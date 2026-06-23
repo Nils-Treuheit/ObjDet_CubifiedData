@@ -1,0 +1,153 @@
+path: /mnt/HDD1/Project_Data/public_datasets/coco
+train: train2017
+val: val2017
+test: val2017
+
+nc: 146
+names:
+  0: person
+  1: bicycle
+  2: car
+  3: motorcycle
+  4: airplane
+  5: bus
+  6: train
+  7: truck
+  8: boat
+  9: traffic light
+  10: fire hydrant
+  11: stop sign
+  12: parking meter
+  13: bench
+  14: bird
+  15: cat
+  16: dog
+  17: horse
+  18: sheep
+  19: cow
+  20: elephant
+  21: bear
+  22: zebra
+  23: giraffe
+  24: backpack
+  25: umbrella
+  26: handbag
+  27: tie
+  28: suitcase
+  29: frisbee
+  30: skis
+  31: snowboard
+  32: sports ball
+  33: kite
+  34: baseball bat
+  35: baseball glove
+  36: skateboard
+  37: surfboard
+  38: tennis racket
+  39: bottle
+  40: wine glass
+  41: cup
+  42: fork
+  43: knife
+  44: spoon
+  45: bowl
+  46: banana
+  47: apple
+  48: sandwich
+  49: orange
+  50: broccoli
+  51: carrot
+  52: hot dog
+  53: pizza
+  54: donut
+  55: cake
+  56: chair
+  57: couch
+  58: potted plant
+  59: bed
+  60: dining table
+  61: toilet
+  62: tv
+  63: laptop
+  64: mouse
+  65: remote
+  66: keyboard
+  67: cell phone
+  68: microwave
+  69: oven
+  70: toaster
+  71: sink
+  72: refrigerator
+  73: book
+  74: clock
+  75: vase
+  76: scissors
+  77: teddy bear
+  78: hair drier
+  79: toothbrush
+  80: 0_B
+  81: 0_W
+  82: 1_B
+  83: 1_W
+  84: 2_B
+  85: 2_W
+  86: 3_B
+  87: 3_W
+  88: 4_W
+  89: 5_W
+  90: 6_W
+  91: 7_W
+  92: 8_W
+  93: 9_W
+  94: A_B
+  95: A_W
+  96: B_B
+  97: B_W
+  98: C_B
+  99: C_W
+  100: D_B
+  101: D_W
+  102: E_B
+  103: E_W
+  104: F_B
+  105: F_W
+  106: G_B
+  107: G_W
+  108: H_B
+  109: H_W
+  110: I_B
+  111: I_W
+  112: J_B
+  113: J_W
+  114: K_B
+  115: K_W
+  116: L_B
+  117: L_W
+  118: M_B
+  119: M_W
+  120: N_B
+  121: N_W
+  122: O_B
+  123: O_W
+  124: P_B
+  125: P_W
+  126: Q_B
+  127: Q_W
+  128: R_B
+  129: R_W
+  130: S_B
+  131: S_W
+  132: T_B
+  133: T_W
+  134: U_B
+  135: U_W
+  136: V_B
+  137: V_W
+  138: W_B
+  139: W_W
+  140: X_B
+  141: X_W
+  142: Y_B
+  143: Y_W
+  144: Z_B
+  145: Z_W
