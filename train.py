@@ -5,8 +5,55 @@ import argparse
 from pathlib import Path
 
 import torch
+import yaml
 from ultralytics import YOLO
 from ultralytics.models.yolo.detect.train import DetectionTrainer
+from ultralytics.models.yolo.obb.train import OBBTrainer
+
+
+def _detect_annotation_format(ann_path):
+    ap = Path(ann_path)
+    if ap.suffix == ".json" and ap.exists():
+        return "coco"
+    if ap.suffix == "" and ap.exists() and ap.is_dir():
+        return "dota"
+    # Try common patterns
+    json_path = ap.parent / f"instances_{ap.name}.json"
+    if json_path.exists():
+        return "coco"
+    dota_dir = ap / "version1.0" if ap.exists() else None
+    if dota_dir and dota_dir.exists():
+        return "dota"
+    ap_parent = ap.parent / "annotations"
+    if (ap_parent / f"instances_{ap.name}.json").exists():
+        return "coco"
+    if (ap_parent / "version1.0").exists():
+        return "dota"
+    return None
+
+
+def _get_annotation_path(img_path):
+    img_dir = Path(img_path)
+    # COCO: annotations/instances_{dirname}.json
+    coco_path = img_dir.parent / "annotations" / f"instances_{img_dir.name}.json"
+    if coco_path.exists():
+        return str(coco_path), "coco"
+    # DOTA: annotations/version1.0/
+    dota_path = img_dir.parent / "annotations" / "version1.0"
+    if dota_path.exists():
+        return str(dota_path), "dota"
+    return None, None
+
+
+def _inject_labels(dataset, ann_path, fmt, use_obb=False):
+    if fmt == "coco":
+        from datasets.coco_loader import inject_coco_labels
+        inject_coco_labels(dataset, ann_path, use_obb=use_obb)
+    elif fmt == "dota":
+        from datasets.dota_loader import inject_dota_labels
+        inject_dota_labels(dataset, ann_path)
+    from datasets.coco_loader import rewrite_cache
+    rewrite_cache(dataset)
 
 
 def main():
@@ -15,8 +62,10 @@ def main():
     )
     parser.add_argument("--data", type=str, required=True, help="Path to data.yaml")
     parser.add_argument("--model", type=str, default="yolo26m",
-                        choices=["yolo26n", "yolo26s", "yolo26m", "yolo26l", "yolo26x"],
-                        help="Model size (default: yolo26m)")
+                        help="Model size (e.g., yolo26n, yolo26m, yolo26n-obb, yolo26s-obb)")
+    parser.add_argument("--task", type=str, default="detect",
+                        choices=["detect", "obb"],
+                        help="Task type (detect=HBB, obb=oriented bbox)")
     parser.add_argument("--epochs", type=int, default=100, help="Number of epochs")
     parser.add_argument("--batch", type=int, default=16, help="Batch size")
     parser.add_argument("--imgsz", type=int, default=640, help="Input image size")
@@ -74,7 +123,6 @@ def main():
     # ------------------------------
     if args.debug_pipeline:
         import copy
-        import yaml
         import tempfile
         import cv2
         import numpy as np
@@ -94,7 +142,7 @@ def main():
         train_path = (base / train_rel).resolve()
         names = data_dict.get("names", {})
 
-        ann_file = base / "annotations" / f"instances_{train_rel}.json"
+        ann_file, ann_fmt = _get_annotation_path(train_path)
 
         img_exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
         all_ims = sorted(
@@ -116,7 +164,7 @@ def main():
             "rect": False,
             "cache": False,
             "single_cls": False,
-            "task": "detect",
+            "task": args.task,
             "classes": None,
             "fraction": 1.0,
         })
@@ -149,21 +197,22 @@ def main():
                 mode="train", rect=False, stride=32,
             )
 
-            # Inject COCO labels for every image in the batch
+            # Inject labels for every image in the batch
             from ultralytics.utils.instance import Instances
 
             for img_idx, im_file in enumerate(batch_ims):
-                raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
-                if len(raw_labels_np) > 0:
-                    coco_cls = raw_labels_np[:, 0].astype(np.float32)
-                    coco_bboxes = raw_labels_np[:, 1:5].astype(np.float32)
-                    batch_ds.labels[img_idx]["cls"] = coco_cls
-                    batch_ds.labels[img_idx]["bboxes"] = coco_bboxes
-                    batch_ds.labels[img_idx]["instances"] = Instances(
-                        bboxes=coco_bboxes,
-                        bbox_format="xywh",
-                        normalized=True,
-                    )
+                if ann_fmt == "coco":
+                    raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
+                    if len(raw_labels_np) > 0:
+                        coco_cls = raw_labels_np[:, 0].astype(np.float32)
+                        coco_bboxes = raw_labels_np[:, 1:5].astype(np.float32)
+                        batch_ds.labels[img_idx]["cls"] = coco_cls
+                        batch_ds.labels[img_idx]["bboxes"] = coco_bboxes
+                        batch_ds.labels[img_idx]["instances"] = Instances(
+                            bboxes=coco_bboxes,
+                            bbox_format="xywh",
+                            normalized=True,
+                        )
 
             if args.cube_dir:
                 from datasets.cube_augmenter import OnTheFlyCubeAugmentation
@@ -171,6 +220,7 @@ def main():
                 cube_aug = OnTheFlyCubeAugmentation(
                     dice_root_dir=args.cube_dir,
                     class_offset=args.class_offset,
+                    obb_mode=(args.task == "obb"),
                 )
                 batch_ds = wrap_dataset_with_cubes(batch_ds, cube_aug)
 
@@ -191,7 +241,10 @@ def main():
 
                 # Stage 0: original image (native resolution, COCO labels only)
                 raw_img = cv2.imread(str(im_file))
-                raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
+                if ann_fmt == "coco":
+                    raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
+                else:
+                    raw_labels_np = np.empty((0, 5), dtype=np.float32)
 
                 # Stage 1: after load_image + cube placement (before YOLO transforms)
                 pre = batch_ds.get_image_and_label(img_idx)
@@ -231,27 +284,34 @@ def main():
     # Normal training mode
     # ------------------------------
 
-    # Pre-build COCO cache files so the YOLO dataset finds labels immediately
-    import yaml
-    from datasets.coco_loader import build_coco_cache
+    use_obb = args.task == "obb"
 
     data_cfg = yaml.safe_load(open(args.data))
     data_root = Path(data_cfg.get("path", "."))
     for split in ("train", "val"):
         img_dir = data_root / data_cfg[split]
-        ann_path = data_root / "annotations" / f"instances_{data_cfg[split]}.json"
+        ann_path, ann_fmt = _get_annotation_path(str(img_dir))
         cache_path = img_dir.with_suffix(".cache")
-        if ann_path.exists():
+        if ann_fmt == "coco":
+            from datasets.coco_loader import build_coco_cache
             build_coco_cache(str(cache_path), str(img_dir), str(ann_path),
+                             prefix=f"{split}: ", use_obb=use_obb)
+        elif ann_fmt == "dota":
+            from datasets.dota_loader import build_dota_cache
+            build_dota_cache(str(cache_path), str(img_dir), str(ann_path),
                              prefix=f"{split}: ")
 
     model = YOLO(weight_path) if weight_path else YOLO(args.model + ".yaml")
 
-    # Patch trainer to inject COCO JSON labels and optionally add cube augmentation
-    from datasets.coco_loader import inject_coco_labels, rewrite_cache, get_annotation_path_from_imgdir
+    # Patch trainer to inject labels and optionally add cube augmentation
     from datasets.cube_dataset import wrap_dataset_with_cubes
 
-    orig_build_dataset = DetectionTrainer.build_dataset
+    if use_obb:
+        TrainerClass = OBBTrainer
+    else:
+        TrainerClass = DetectionTrainer
+
+    orig_build_dataset = TrainerClass.build_dataset
 
     cube_aug = None
     if args.cube_dir:
@@ -260,19 +320,19 @@ def main():
         cube_aug = OnTheFlyCubeAugmentation(
             dice_root_dir=args.cube_dir,
             class_offset=args.class_offset,
+            obb_mode=use_obb,
         )
 
     def patched_build_dataset(self, img_path, mode="train", batch=None):
         ds = orig_build_dataset(self, img_path, mode, batch)
-        ann_path = get_annotation_path_from_imgdir(img_path)
-        if Path(ann_path).exists():
-            inject_coco_labels(ds, ann_path)
-            rewrite_cache(ds)
+        ann_path, ann_fmt = _get_annotation_path(img_path)
+        if ann_fmt:
+            _inject_labels(ds, ann_path, ann_fmt, use_obb=use_obb)
         if cube_aug is not None:
             ds = wrap_dataset_with_cubes(ds, cube_aug)
         return ds
 
-    DetectionTrainer.build_dataset = patched_build_dataset
+    TrainerClass.build_dataset = patched_build_dataset
 
     try:
         results = model.train(
@@ -290,9 +350,10 @@ def main():
             freeze=args.freeze,
             patience=args.patience,
             amp=True,
+            task=args.task,
         )
     finally:
-        DetectionTrainer.build_dataset = orig_build_dataset
+        TrainerClass.build_dataset = orig_build_dataset
 
     print(f"\nTraining complete. Best model saved in {results.save_dir}")
 

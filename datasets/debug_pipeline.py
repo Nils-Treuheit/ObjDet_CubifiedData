@@ -37,24 +37,40 @@ def _get_labels_from_dict(data):
 # Drawing helpers
 # ---------------------------------------------------------------------------
 
-def _draw_labels_on_bgr(img_bgr, cls_arr, bboxes_xywh, class_names):
-    """Draw boxes on a BGR numpy image. bboxes in normalized xywh format."""
-    h, w = img_bgr.shape[:2]
-    overlay = img_bgr.copy()
-    for i in range(len(cls_arr)):
-        cls_id = int(cls_arr[i].item())
-        xc, yc, bw, bh = bboxes_xywh[i]
-        if isinstance(xc, torch.Tensor):
-            xc, yc, bw, bh = xc.item(), yc.item(), bw.item(), bh.item()
+def _draw_bbox(img, cls_id, bbox, color, class_names, is_obb=False):
+    h, w = img.shape[:2]
+    nm = class_names.get(str(cls_id), str(cls_id)) if class_names else str(cls_id)
+    if is_obb:
+        angle = bbox[4].item() if hasattr(bbox[4], 'item') else bbox[4]
+        cx, cy, bw, bh = [x.item() if hasattr(x, 'item') else x for x in bbox[:4]]
+        cx *= w; cy *= h; bw *= w; bh *= h
+        rect = ((cx, cy), (bw, bh), angle * 180 / 3.14159)
+        box = cv2.boxPoints(rect)
+        box = box.astype(np.int32)
+        cv2.polylines(img, [box], True, color, 2)
+        cv2.putText(img, nm, (int(cx - bw/2), max(int(cy - bh/2 - 4), 12)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+    else:
+        xc, yc, bw, bh = [x.item() if hasattr(x, 'item') else x for x in bbox]
         x1 = int((xc - bw / 2) * w)
         y1 = int((yc - bh / 2) * h)
         x2 = int((xc + bw / 2) * w)
         y2 = int((yc + bh / 2) * h)
-        color = _COLORS[cls_id % len(_COLORS)]
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), color, 2)
-        nm = class_names.get(str(cls_id), str(cls_id)) if class_names else str(cls_id)
-        cv2.putText(overlay, nm, (x1, max(y1 - 4, 12)),
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(img, nm, (x1, max(y1 - 4, 12)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+
+
+def _draw_labels_on_bgr(img_bgr, cls_arr, bboxes_xywh, class_names):
+    """Draw boxes on a BGR numpy image. bboxes in normalized xywh format."""
+    h, w = img_bgr.shape[:2]
+    overlay = img_bgr.copy()
+    is_obb = bboxes_xywh.shape[1] == 5 if hasattr(bboxes_xywh, 'shape') else False
+    for i in range(len(cls_arr)):
+        cls_id = int(cls_arr[i].item())
+        bbox = bboxes_xywh[i]
+        color = _COLORS[cls_id % len(_COLORS)]
+        _draw_bbox(overlay, cls_id, bbox, color, class_names, is_obb=is_obb)
     return overlay
 
 
@@ -63,21 +79,12 @@ def _draw_labels_on_tensor(tensor_img, cls_arr, bboxes_xywh, class_names):
     img = tensor_img.permute(1, 2, 0).cpu().numpy() * 255
     img = img.astype(np.uint8).copy()
     img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    h, w = img.shape[:2]
+    is_obb = bboxes_xywh.shape[1] == 5 if hasattr(bboxes_xywh, 'shape') else False
     for i in range(len(cls_arr)):
         cls_id = int(cls_arr[i].item())
-        xc, yc, bw, bh = bboxes_xywh[i]
-        if isinstance(xc, torch.Tensor):
-            xc, yc, bw, bh = xc.item(), yc.item(), bw.item(), bh.item()
-        x1 = int((xc - bw / 2) * w)
-        y1 = int((yc - bh / 2) * h)
-        x2 = int((xc + bw / 2) * w)
-        y2 = int((yc + bh / 2) * h)
+        bbox = bboxes_xywh[i]
         color = _COLORS[cls_id % len(_COLORS)]
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
-        nm = class_names.get(str(cls_id), str(cls_id)) if class_names else str(cls_id)
-        cv2.putText(img, nm, (x1, max(y1 - 4, 12)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+        _draw_bbox(img, cls_id, bbox, color, class_names, is_obb=is_obb)
     return img
 
 

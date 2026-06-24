@@ -42,7 +42,7 @@ def get_annotation_path_from_imgdir(img_path):
     return str((img_dir.parent / "annotations" / f"instances_{img_dir.name}.json").resolve())
 
 
-def inject_coco_labels(dataset, ann_path):
+def inject_coco_labels(dataset, ann_path, use_obb=False):
     coco = _load_coco_json(ann_path)
     name_to_id, id_to_img = _build_coco_index(coco)
     cat_map = _build_category_map(coco)
@@ -54,6 +54,7 @@ def inject_coco_labels(dataset, ann_path):
         if img_id is None:
             lb["cls"] = np.empty((0, 1), dtype=np.float32)
             lb["bboxes"] = np.empty((0, 4), dtype=np.float32)
+            lb["segments"] = []
             continue
 
         img_info = id_to_img[img_id]
@@ -63,10 +64,12 @@ def inject_coco_labels(dataset, ann_path):
         if not anns:
             lb["cls"] = np.empty((0, 1), dtype=np.float32)
             lb["bboxes"] = np.empty((0, 4), dtype=np.float32)
+            lb["segments"] = []
             continue
 
         cls_list = []
         bbox_list = []
+        seg_list = []
         for cls_id, x, y, w, h in anns:
             cx = (x + w / 2) / img_w
             cy = (y + h / 2) / img_h
@@ -74,9 +77,20 @@ def inject_coco_labels(dataset, ann_path):
             nh = h / img_h
             cls_list.append(cls_id)
             bbox_list.append([cx, cy, nw, nh])
+            if use_obb:
+                x1_n = x / img_w
+                y1_n = y / img_h
+                x2_n = (x + w) / img_w
+                y2_n = (y + h) / img_h
+                seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
+                                          [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
 
         lb["cls"] = np.array(cls_list, dtype=np.float32).reshape(-1, 1)
         lb["bboxes"] = np.array(bbox_list, dtype=np.float32).reshape(-1, 4)
+        if use_obb:
+            lb["segments"] = seg_list
+        else:
+            lb["segments"] = []
 
 
 def rewrite_cache(dataset):
@@ -101,7 +115,7 @@ def rewrite_cache(dataset):
     save_dataset_cache_file(dataset.prefix, cache_path, cache, DATASET_CACHE_VERSION)
 
 
-def build_coco_cache(cache_path, img_path, ann_path, prefix="coco: "):
+def build_coco_cache(cache_path, img_path, ann_path, prefix="coco: ", use_obb=False):
     """Build a .cache file from COCO JSON, avoiding per-image disk scan."""
     from ultralytics.data.dataset import DATASET_CACHE_VERSION
     from ultralytics.data.utils import save_dataset_cache_file, get_hash, IMG_FORMATS, img2label_paths
@@ -156,20 +170,29 @@ def build_coco_cache(cache_path, img_path, ann_path, prefix="coco: "):
 
         cls_list = []
         bbox_list = []
+        seg_list = []
+        img_w, img_h = img_info["width"], img_info["height"]
         for cls_id, x, y, w, h in anns:
-            cx = (x + w / 2) / img_info["width"]
-            cy = (y + h / 2) / img_info["height"]
-            nw = w / img_info["width"]
-            nh = h / img_info["height"]
+            cx = (x + w / 2) / img_w
+            cy = (y + h / 2) / img_h
+            nw = w / img_w
+            nh = h / img_h
             cls_list.append(cls_id)
             bbox_list.append([cx, cy, nw, nh])
+            if use_obb:
+                x1_n = x / img_w
+                y1_n = y / img_h
+                x2_n = (x + w) / img_w
+                y2_n = (y + h) / img_h
+                seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
+                                          [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
 
         labels.append({
             "im_file": im_file,
             "shape": shape,
             "cls": np.array(cls_list, dtype=np.float32).reshape(-1, 1),
             "bboxes": np.array(bbox_list, dtype=np.float32).reshape(-1, 4),
-            "segments": [],
+            "segments": seg_list if use_obb else [],
             "keypoints": np.zeros((0, 3), dtype=np.float32),
             "normalized": True,
             "bbox_format": "xywh",

@@ -4,6 +4,15 @@ import cv2
 import numpy as np
 
 
+def parse_cube_base_angle(filename):
+    base_name = os.path.splitext(os.path.basename(filename))[0]
+    parts = base_name.split('_')
+    try:
+        return float(parts[2])
+    except (IndexError, ValueError):
+        return 0.0
+
+
 def _detect_bg_from_folder(folder_name):
     name = os.path.basename(folder_name)
     parts = name.rsplit("_", 1)
@@ -21,7 +30,7 @@ def _create_alpha_from_bg(image, bg_type):
 class OnTheFlyCubeAugmentation:
     def __init__(self, dice_root_dir, min_scale=0.05, max_scale=0.25,
                  min_cubes=1, max_cubes=5, p=0.5, max_attempts=5,
-                 class_offset=None):
+                 class_offset=None, obb_mode=False):
         self.dice_root_dir = dice_root_dir
         self.min_scale = min_scale
         self.max_scale = max_scale
@@ -30,6 +39,7 @@ class OnTheFlyCubeAugmentation:
         self.p = p
         self.max_attempts = max_attempts
         self.class_offset = class_offset
+        self.obb_mode = obb_mode
 
         self.cat_to_images = {}
         self.cat_bg_type = {}
@@ -102,13 +112,28 @@ class OnTheFlyCubeAugmentation:
         obb_list = []
         for lbl in labels_norm:
             cls_id = int(lbl[0])
-            xc, yc, w, h = lbl[1] * img_w, lbl[2] * img_h, lbl[3] * img_w, lbl[4] * img_h
-            x1, y1 = (xc - w / 2), (yc - h / 2)
-            x2, y2 = (xc + w / 2), (yc - h / 2)
-            x3, y3 = (xc + w / 2), (yc + h / 2)
-            x4, y4 = (xc - w / 2), (yc + h / 2)
-            obb_list.append([cls_id, x1, y1, x2, y2, x3, y3, x4, y4])
+            n_coords = len(lbl) - 1
+            if n_coords == 4:
+                xc, yc, w, h = lbl[1] * img_w, lbl[2] * img_h, lbl[3] * img_w, lbl[4] * img_h
+                x1, y1 = (xc - w / 2), (yc - h / 2)
+                x2, y2 = (xc + w / 2), (yc - h / 2)
+                x3, y3 = (xc + w / 2), (yc + h / 2)
+                x4, y4 = (xc - w / 2), (yc + h / 2)
+                obb_list.append([cls_id, x1, y1, x2, y2, x3, y3, x4, y4])
+            elif n_coords == 8:
+                obb_list.append([cls_id] + [c * img_w if i % 2 == 0 else c * img_h for i, c in enumerate(lbl[1:])])
         return obb_list
+
+    def _hbb_from_obb(self, corners, img_w, img_h):
+        xs = corners[0::2]
+        ys = corners[1::2]
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        xc = (x_min + x_max) / 2.0 / img_w
+        yc = (y_min + y_max) / 2.0 / img_h
+        bw = (x_max - x_min) / img_w
+        bh = (y_max - y_min) / img_h
+        return [xc, yc, bw, bh]
 
     def __call__(self, image, labels):
         if not self.available_cube_ids or random.random() > self.p:
@@ -116,12 +141,16 @@ class OnTheFlyCubeAugmentation:
 
         bg_h, bg_w = image.shape[:2]
         augmented_image = image.copy()
-        new_labels = list(labels)
 
-        obb_labels = self._yolo_to_corners(new_labels, bg_w, bg_h)
+        obb_inputs = self._yolo_to_corners(labels, bg_w, bg_h)
+
+        if self.obb_mode:
+            new_labels = [[lbl[0]] + [c / bg_w if i % 2 == 0 else c / bg_h for i, c in enumerate(lbl[1:])] for lbl in obb_inputs]
+        else:
+            new_labels = list(labels)
 
         original_boxes = []
-        for lbl in obb_labels:
+        for lbl in obb_inputs:
             pts_x = [lbl[1], lbl[3], lbl[5], lbl[7]]
             pts_y = [lbl[2], lbl[4], lbl[6], lbl[8]]
             x_min, x_max = min(pts_x), max(pts_x)
@@ -142,7 +171,9 @@ class OnTheFlyCubeAugmentation:
             if dice_img.shape[2] == 3:
                 dice_img = _create_alpha_from_bg(dice_img, bg_type)
 
+            base_angle = parse_cube_base_angle(dice_path)
             add_rot = random.randint(0, 360)
+            total_angle = (base_angle + add_rot) % 360
             dice_img = self._rotate_image(dice_img, add_rot)
 
             t_w = int(bg_w * random.uniform(self.min_scale, self.max_scale))
@@ -195,17 +226,22 @@ class OnTheFlyCubeAugmentation:
                 augmented_image = self._overlay(augmented_image, dice_img, rx, ry)
                 newly_placed_cubes.append(cand_box)
 
-                xs = [pt[0] + rx for pt in local_corners]
-                ys = [pt[1] + ry for pt in local_corners]
-                x_min, x_max = min(xs), max(xs)
-                y_min, y_max = min(ys), max(ys)
-                box_w, box_h = x_max - x_min, y_max - y_min
-                xc = (x_min + x_max) / 2.0 / bg_w
-                yc = (y_min + y_max) / 2.0 / bg_h
-                bw = box_w / bg_w
-                bh = box_h / bg_h
-
-                new_labels.append([chosen_cls, xc, yc, bw, bh])
+                world_corners = [[pt[0] + rx, pt[1] + ry] for pt in local_corners]
+                if self.obb_mode:
+                    obb_line = [chosen_cls]
+                    for pt in world_corners:
+                        obb_line.extend([pt[0] / bg_w, pt[1] / bg_h])
+                    new_labels.append(obb_line)
+                else:
+                    xs = [pt[0] for pt in world_corners]
+                    ys = [pt[1] for pt in world_corners]
+                    x_min, x_max = min(xs), max(xs)
+                    y_min, y_max = min(ys), max(ys)
+                    xc = (x_min + x_max) / 2.0 / bg_w
+                    yc = (y_min + y_max) / 2.0 / bg_h
+                    bw = (x_max - x_min) / bg_w
+                    bh = (y_max - y_min) / bg_h
+                    new_labels.append([chosen_cls, xc, yc, bw, bh])
                 success = True
                 break
 

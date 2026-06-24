@@ -1,13 +1,9 @@
-# DOTA v1 for YOLO detection (horizontal bbox) or OBB
-# Requires labels converted via scripts/convert_dota.py
-
+# DOTA v1 for YOLO detection (use --task detect for HBB, --task obb for OBB)
+# Requires labels converted via scripts/convert_dota.py for HBB mode.
+# For OBB mode, the raw DOTA annotations in annotations/version1.0/ are used automatically.
 path: /mnt/HDD1/Project_Data/public_datasets/dotav1
-train: images
-val: images
-
-# For OBB (oriented bbox) mode, comment out above and use:
-# train: /mnt/HDD1/Project_Data/public_datasets/dotav1/train
-# val: /mnt/HDD1/Project_Data/public_datasets/dotav1/val
+train: train/images
+val: val/images
 
 nc: 15
 names:
