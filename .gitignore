@@ -3,3 +3,6 @@ runs/*
 __pycache__/*
 models/*
 debug_info/*
+pipeline_vis/*
+*.npz
+*/__pycache__/*

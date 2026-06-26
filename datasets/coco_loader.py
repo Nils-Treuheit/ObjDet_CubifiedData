@@ -3,6 +3,7 @@ from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 
@@ -33,7 +34,12 @@ def _build_image_annotations(coco, cat_map):
         if cls_id is None:
             continue
         x, y, w, h = ann["bbox"]
-        img_to_anns[ann["image_id"]].append((cls_id, x, y, w, h))
+        seg = ann.get("segmentation")
+        if isinstance(seg, list) and len(seg) > 0 and isinstance(seg[0], list):
+            seg = seg[0]
+        else:
+            seg = None
+        img_to_anns[ann["image_id"]].append((cls_id, x, y, w, h, seg))
     return img_to_anns
 
 
@@ -70,7 +76,7 @@ def inject_coco_labels(dataset, ann_path, use_obb=False):
         cls_list = []
         bbox_list = []
         seg_list = []
-        for cls_id, x, y, w, h in anns:
+        for cls_id, x, y, w, h, seg in anns:
             cx = (x + w / 2) / img_w
             cy = (y + h / 2) / img_h
             nw = w / img_w
@@ -78,12 +84,20 @@ def inject_coco_labels(dataset, ann_path, use_obb=False):
             cls_list.append(cls_id)
             bbox_list.append([cx, cy, nw, nh])
             if use_obb:
-                x1_n = x / img_w
-                y1_n = y / img_h
-                x2_n = (x + w) / img_w
-                y2_n = (y + h) / img_h
-                seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
-                                          [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
+                if seg is not None and len(seg) >= 6:
+                    pts = np.array(seg, dtype=np.float32).reshape(-1, 2)
+                    rect = cv2.minAreaRect(pts)
+                    box = cv2.boxPoints(rect)
+                    box[:, 0] /= img_w
+                    box[:, 1] /= img_h
+                    seg_list.append(box.astype(np.float32))
+                else:
+                    x1_n = x / img_w
+                    y1_n = y / img_h
+                    x2_n = (x + w) / img_w
+                    y2_n = (y + h) / img_h
+                    seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
+                                              [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
 
         lb["cls"] = np.array(cls_list, dtype=np.float32).reshape(-1, 1)
         lb["bboxes"] = np.array(bbox_list, dtype=np.float32).reshape(-1, 4)
@@ -172,7 +186,7 @@ def build_coco_cache(cache_path, img_path, ann_path, prefix="coco: ", use_obb=Fa
         bbox_list = []
         seg_list = []
         img_w, img_h = img_info["width"], img_info["height"]
-        for cls_id, x, y, w, h in anns:
+        for cls_id, x, y, w, h, seg in anns:
             cx = (x + w / 2) / img_w
             cy = (y + h / 2) / img_h
             nw = w / img_w
@@ -180,12 +194,20 @@ def build_coco_cache(cache_path, img_path, ann_path, prefix="coco: ", use_obb=Fa
             cls_list.append(cls_id)
             bbox_list.append([cx, cy, nw, nh])
             if use_obb:
-                x1_n = x / img_w
-                y1_n = y / img_h
-                x2_n = (x + w) / img_w
-                y2_n = (y + h) / img_h
-                seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
-                                          [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
+                if seg is not None and len(seg) >= 6:
+                    pts = np.array(seg, dtype=np.float32).reshape(-1, 2)
+                    rect = cv2.minAreaRect(pts)
+                    box = cv2.boxPoints(rect)
+                    box[:, 0] /= img_w
+                    box[:, 1] /= img_h
+                    seg_list.append(box.astype(np.float32))
+                else:
+                    x1_n = x / img_w
+                    y1_n = y / img_h
+                    x2_n = (x + w) / img_w
+                    y2_n = (y + h) / img_h
+                    seg_list.append(np.array([[x1_n, y1_n], [x2_n, y1_n],
+                                              [x2_n, y2_n], [x1_n, y2_n]], dtype=np.float32))
 
         labels.append({
             "im_file": im_file,

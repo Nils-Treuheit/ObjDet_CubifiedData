@@ -1,0 +1,326 @@
+Using weights: /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/models/yolo26n-obb.pt
+Data config:   data/coco_cubes.yaml
+Device:        0
+Batch size:    32
+Image size:    640
+Epochs:        100
+Cube dataset:  /mnt/HDD1/Project_Data/classes_full/classes
+Class offset:  80
+
+train: New cache created: /mnt/HDD1/Project_Data/public_datasets/coco/train2017.cache
+val: New cache created: /mnt/HDD1/Project_Data/public_datasets/coco/val2017.cache
+New https://pypi.org/project/ultralytics/8.4.75 available 😃 Update with 'pip install -U ultralytics'
+Ultralytics 8.4.70 🚀 Python-3.10.12 torch-2.12.0+cu130 CUDA:0 (NVIDIA GeForce RTX 5090, 32108MiB)
+engine/trainer: agnostic_nms=False, amp=True, angle=1.0, augment=False, auto_augment=randaugment, batch=32, bgr=0.0, box=7.5, cache=False, cfg=None, classes=None, close_mosaic=10, cls=0.5, cls_pw=0.0, compile=False, conf=None, copy_paste=0.0, copy_paste_mode=flip, cos_lr=False, cutmix=0.0, data=data/coco_cubes.yaml, degrees=0.0, deterministic=True, device=0, dfl=1.5, dnn=False, dropout=0.0, dynamic=False, embed=None, end2end=None, epochs=100, erasing=0.4, exist_ok=False, fliplr=0.5, flipud=0.0, format=torchscript, fraction=1.0, freeze=0, half=False, hsv_h=0.015, hsv_s=0.7, hsv_v=0.4, imgsz=640, int8=False, iou=0.7, keras=False, kobj=1.0, line_width=None, lr0=0.01, lrf=0.01, mask_ratio=4, max_det=300, mixup=0.0, mode=train, model=/mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/models/yolo26n-obb.pt, momentum=0.937, mosaic=1.0, multi_scale=0.0, name=coco_obb_100ep-2, nbs=64, nms=False, opset=None, optimize=False, optimizer=MuSGD, overlap_mask=True, patience=50, perspective=0.0, plots=True, pose=12.0, pretrained=True, profile=False, project=runs, rect=False, resume=False, retina_masks=False, rle=1.0, save=True, save_conf=False, save_crop=False, save_dir=/mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2, save_frames=False, save_json=False, save_period=-1, save_txt=False, scale=0.5, seed=0, shear=0.0, show=False, show_boxes=True, show_conf=True, show_labels=True, simplify=True, single_cls=False, source=None, split=val, stream_buffer=False, task=obb, time=None, tracker=botsort.yaml, translate=0.1, val=True, verbose=True, vid_stride=1, visualize=False, warmup_bias_lr=0.1, warmup_epochs=3.0, warmup_momentum=0.8, weight_decay=0.0005, workers=4, workspace=None
+Overriding model.yaml nc=15 with nc=146
+
+                   from  n    params  module                                       arguments                     
+  0                  -1  1       464  ultralytics.nn.modules.conv.Conv             [3, 16, 3, 2]                 
+  1                  -1  1      4672  ultralytics.nn.modules.conv.Conv             [16, 32, 3, 2]                
+  2                  -1  1      6640  ultralytics.nn.modules.block.C3k2            [32, 64, 1, False, 0.25]      
+  3                  -1  1     36992  ultralytics.nn.modules.conv.Conv             [64, 64, 3, 2]                
+  4                  -1  1     26080  ultralytics.nn.modules.block.C3k2            [64, 128, 1, False, 0.25]     
+  5                  -1  1    147712  ultralytics.nn.modules.conv.Conv             [128, 128, 3, 2]              
+  6                  -1  1     87040  ultralytics.nn.modules.block.C3k2            [128, 128, 1, True]           
+  7                  -1  1    295424  ultralytics.nn.modules.conv.Conv             [128, 256, 3, 2]              
+  8                  -1  1    346112  ultralytics.nn.modules.block.C3k2            [256, 256, 1, True]           
+  9                  -1  1    164608  ultralytics.nn.modules.block.SPPF            [256, 256, 5, 3, True]        
+ 10                  -1  1    249728  ultralytics.nn.modules.block.C2PSA           [256, 256, 1]                 
+ 11                  -1  1         0  torch.nn.modules.upsampling.Upsample         [None, 2, 'nearest']          
+ 12             [-1, 6]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           
+ 13                  -1  1    119808  ultralytics.nn.modules.block.C3k2            [384, 128, 1, True]           
+ 14                  -1  1         0  torch.nn.modules.upsampling.Upsample         [None, 2, 'nearest']          
+ 15             [-1, 4]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           
+ 16                  -1  1     34304  ultralytics.nn.modules.block.C3k2            [256, 64, 1, True]            
+ 17                  -1  1     36992  ultralytics.nn.modules.conv.Conv             [64, 64, 3, 2]                
+ 18            [-1, 13]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           
+ 19                  -1  1     95232  ultralytics.nn.modules.block.C3k2            [192, 128, 1, True]           
+ 20                  -1  1    147712  ultralytics.nn.modules.conv.Conv             [128, 128, 3, 2]              
+ 21            [-1, 10]  1         0  ultralytics.nn.modules.conv.Concat           [1]                           
+ 22                  -1  1    463104  ultralytics.nn.modules.block.C3k2            [384, 256, 1, True, 0.5, True]
+ 23        [16, 19, 22]  1    543906  ultralytics.nn.modules.head.OBB26            [146, 1, 1, True, [64, 128, 256]]
+YOLO26n-obb summary: 291 layers, 2,806,530 parameters, 2,806,530 gradients, 7.1 GFLOPs
+
+Transferred 690/792 items from pretrained weights
+AMP: running Automatic Mixed Precision (AMP) checks...
+AMP: checks passed ✅
+train: Fast image access ✅ (ping: 0.0±0.0 ms, read: 2241.1±637.8 MB/s, size: 195.4 KB)
+
+train: Scanning /mnt/HDD1/Project_Data/public_datasets/coco/train2017.cache... 117266 images, 1021 backgrounds, 0 corrupt: 100% ━━━━━━━━━━━━ 118287/118287 26.1Git/s 0.0s
+train: New cache created: /mnt/HDD1/Project_Data/public_datasets/coco/train2017.cache
+val: Fast image access ✅ (ping: 0.1±0.0 ms, read: 1150.3±422.8 MB/s, size: 147.9 KB)
+
+val: Scanning /mnt/HDD1/Project_Data/public_datasets/coco/val2017.cache... 4952 images, 48 backgrounds, 0 corrupt: 100% ━━━━━━━━━━━━ 5000/5000 313.0Mit/s 0.0s
+val: New cache created: /mnt/HDD1/Project_Data/public_datasets/coco/val2017.cache
+optimizer: MuSGD(lr=0.01, momentum=0.937) with parameter groups 126 weight(decay=0.0), 144 weight(decay=0.0005), 144 bias(decay=0.0)
+Plotting labels to /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2/labels.jpg... 
+Image sizes 640 train, 640 val
+Using 4 dataloader workers
+Logging results to /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2
+Starting training for 100 epochs...
+
+Epoch CLS    GPU_mem   box_loss   cls_loss   dfl_loss angle_loss  Instances
+1     all       5000      26070      0.396      0.389      0.425      0.416
+2     all       5000      25521      0.438      0.432      0.447      0.443
+3     all       5000      25577       0.44      0.434      0.448      0.444
+4     all       5000      25457      0.443      0.443      0.449      0.446
+5     all       5000      25695      0.449      0.448       0.45      0.447
+6     all       5000      25197      0.449      0.448       0.45      0.447
+7     all       5000      25774      0.449      0.447       0.45      0.448
+8     all       5000      25904      0.449      0.448       0.45      0.448
+9     all       5000      26326      0.449      0.449       0.45      0.448
+10    all       5000      25813      0.449       0.45       0.45      0.448
+11    all       5000      25763       0.45      0.449       0.45      0.448
+12    all       5000      25550       0.45      0.448       0.45      0.448
+13    all       5000      25843       0.45      0.449       0.45      0.448
+14    all       5000      26029       0.45       0.45       0.45      0.448
+15    all       5000      25929       0.45      0.449       0.45      0.448
+16    all       5000      25903      0.449       0.45       0.45      0.449
+17    all       5000      26192       0.45       0.45       0.45      0.449
+18    all       5000      25902       0.45       0.45       0.45      0.449
+19    all       5000      26544       0.45       0.45       0.45      0.449
+20    all       5000      26195       0.45      0.449       0.45      0.449
+21    all       5000      26062       0.45       0.45       0.45      0.449
+22    all       5000      26123      0.449       0.45       0.45      0.449
+23    all       5000      25726      0.449       0.45       0.45      0.449
+24    all       5000      25853      0.441      0.449      0.448      0.446
+25    all       5000      25771       0.44      0.449      0.448      0.447
+26    all       5000      26006      0.443      0.449      0.449      0.447
+27    all       5000      26126      0.446       0.45      0.449      0.448
+28    all       5000      26053      0.447      0.449       0.45      0.449
+29    all       5000      25965      0.447       0.45       0.45      0.448
+30    all       5000      25421      0.448      0.449       0.45      0.449
+31    all       5000      25536      0.448       0.45       0.45      0.448
+32    all       5000      25949       0.45      0.448       0.45      0.449
+33    all       5000      25517      0.449       0.45       0.45      0.449
+34    all       5000      25552       0.45       0.45       0.45      0.449
+35    all       5000      25964       0.45      0.451       0.45      0.449
+36    all       5000      25906       0.45       0.45       0.45      0.449
+37    all       5000      25272       0.45       0.45       0.45      0.449
+38    all       5000      26199       0.45       0.45       0.45      0.449
+39    all       5000      25414      0.451       0.45       0.45      0.449
+40    all       5000      26184      0.451      0.448       0.45      0.449
+41    all       5000      25429      0.451      0.448       0.45      0.449
+42    all       5000      25573       0.45      0.449       0.45      0.449
+43    all       5000      25705       0.45      0.448       0.45      0.449
+44    all       5000      25903       0.45      0.448       0.45      0.449
+45    all       5000      25782      0.449      0.448       0.45      0.448
+46    all       5000      25398       0.45      0.446       0.45      0.448
+47    all       5000      25646      0.449      0.445       0.45      0.448
+48    all       5000      25828      0.448      0.445       0.45      0.448
+49    all       5000      26425      0.446      0.447       0.45      0.448
+50    all       5000      26386      0.449      0.442      0.449      0.448
+51    all       5000      25911      0.448      0.444      0.449      0.448
+52    all       5000      25988      0.448       0.44      0.448      0.446
+53    all       5000      25483      0.451      0.444      0.452       0.45
+54    all       5000      25063      0.447      0.443      0.448      0.446
+55    all       5000      25390      0.449       0.44      0.448      0.447
+56    all       5000      26323      0.449      0.443      0.449      0.448
+57    all       5000      26429      0.448      0.445      0.449      0.448
+58    all       5000      25977      0.448      0.447       0.45      0.449
+59    all       5000      25752       0.45      0.447       0.45      0.449
+60    all       5000      26032       0.45      0.448       0.45      0.449
+61    all       5000      25682      0.449      0.448       0.45      0.449
+62    all       5000      26106      0.451      0.449       0.45      0.449
+63    all       5000      25981      0.451      0.448       0.45      0.449
+64    all       5000      25860      0.451      0.449       0.45      0.449
+65    all       5000      25276      0.451      0.449       0.45      0.449
+66    all       5000      25269       0.45       0.45       0.45      0.449
+67    all       5000      25419      0.451      0.449       0.45      0.449
+68    all       5000      25271       0.45       0.45       0.45      0.449
+69    all       5000      26107      0.451       0.45       0.45      0.449
+70    all       5000      25628      0.451      0.449       0.45      0.449
+71    all       5000      25859       0.45       0.45       0.45      0.449
+72    all       5000      25800      0.451      0.449       0.45      0.449
+73    all       5000      25891      0.451      0.449       0.45      0.449
+74    all       5000      26048      0.451      0.449       0.45      0.449
+75    all       5000      26109      0.451      0.449       0.45      0.449
+76    all       5000      25697      0.451      0.449       0.45      0.449
+77    all       5000      26187      0.451      0.449       0.45      0.449
+78    all       5000      25613      0.451       0.45       0.45      0.449
+79    all       5000      26187      0.451       0.45       0.45      0.449
+80    all       5000      25535      0.451      0.449       0.45      0.449
+81    all       5000      25956      0.451       0.45       0.45      0.449
+82    all       5000      25880      0.451      0.449       0.45      0.449
+83    all       5000      25874      0.451       0.45       0.45      0.449
+84    all       5000      26152      0.451       0.45       0.45      0.449
+85    all       5000      25933      0.451       0.45       0.45      0.449
+86    all       5000      26201      0.451      0.448       0.45      0.449
+87    all       5000      25868      0.451      0.449       0.45      0.449
+88    all       5000      25791      0.451      0.448       0.45      0.449
+89    all       5000      26426      0.451      0.449       0.45      0.449
+90    all       5000      25852      0.451      0.449       0.45      0.449
+
+Closing dataloader mosaic
+
+91    all       5000      26205      0.451      0.449       0.45      0.449
+92    all       5000      25582      0.451       0.45       0.45      0.449
+93    all       5000      26004      0.451       0.45       0.45      0.449
+94    all       5000      25438      0.451       0.45       0.45      0.449
+95    all       5000      26445       0.45      0.451       0.45      0.449
+96    all       5000      25916      0.451      0.451       0.45      0.449
+97    all       5000      26063      0.451      0.451       0.45      0.449
+98    all       5000      25370      0.451      0.451       0.45      0.449
+99    all       5000      25957      0.451      0.451       0.45      0.449
+100   all       5000      25459      0.451      0.451       0.45      0.449
+100 epochs completed in 21.632 hours.
+
+Optimizer stripped from /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2/weights/last.pt, 6.1MB
+Optimizer stripped from /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2/weights/best.pt, 6.1MB
+
+Validating /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2/weights/best.pt...
+Ultralytics 8.4.70 🚀 Python-3.10.12 torch-2.12.0+cu130 CUDA:0 (NVIDIA GeForce RTX 5090, 32108MiB)
+YOLO26n-obb summary (fused): 132 layers, 2,525,781 parameters, 0 gradients, 5.8 GFLOPs
+                 Class     Images  Instances      Box(P          R      mAP50  mAP50-95): 100% ━━━━━━━━━━━━ 157/157 21.6it/s 7.3s
+                   all       5000      25546      0.448       0.44      0.448      0.447
+                person       1316       5365          0          0          0          0
+               bicycle         78        146          0          0          0          0
+                   car        273        988          0          0          0          0
+            motorcycle         79        157          0          0          0          0
+              airplane         51         65          0          0          0          0
+                   bus         82        128          0          0          0          0
+                 train         80         92          0          0          0          0
+                 truck        123        217          0          0          0          0
+                  boat         62        215          0          0          0          0
+         traffic light         84        293          0          0          0          0
+          fire hydrant         43         55          0          0          0          0
+             stop sign         33         35          0          0          0          0
+         parking meter         20         40          0          0          0          0
+                 bench        110        188          0          0          0          0
+                  bird         63        208          0          0          0          0
+                   cat         91        104          0          0          0          0
+                   dog         91        112          0          0          0          0
+                 horse         63        136          0          0          0          0
+                 sheep         28        113          0          0          0          0
+                   cow         43        187          0          0          0          0
+              elephant         48        156          0          0          0          0
+                  bear         22         31          0          0          0          0
+                 zebra         38        105          0          0          0          0
+               giraffe         49        121          0          0          0          0
+              backpack        109        160          0          0          0          0
+              umbrella         94        281          0          0          0          0
+               handbag        146        271          0          0          0          0
+                   tie         67        119          0          0          0          0
+              suitcase         53        178          0          0          0          0
+               frisbee         34         47          0          0          0          0
+                  skis         62        133          0          0          0          0
+             snowboard         22         34          0          0          0          0
+           sports ball         79         98          0          0          0          0
+                  kite         41        154          0          0          0          0
+          baseball bat         44         78          0          0          0          0
+        baseball glove         48         64          0          0          0          0
+            skateboard         66         86          0          0          0          0
+             surfboard         81        127          0          0          0          0
+         tennis racket         78        101          0          0          0          0
+                bottle        183        511          0          0          0          0
+            wine glass         61        196          0          0          0          0
+                   cup        183        441          0          0          0          0
+                  fork         68         98          0          0          0          0
+                 knife         84        154          0          0          0          0
+                 spoon         74        123          0          0          0          0
+                  bowl        152        314          0          0          0          0
+                banana         51        200          0          0          0          0
+                 apple         33         78          0          0          0          0
+              sandwich         47         78          0          0          0          0
+                orange         39        125          0          0          0          0
+              broccoli         37        175          0          0          0          0
+                carrot         43        199          0          0          0          0
+               hot dog         29         75          0          0          0          0
+                 pizza         69        135          0          0          0          0
+                 donut         29        124          0          0          0          0
+                  cake         60        157          0          0          0          0
+                 chair        283        875          0          0          0          0
+                 couch         90        118          0          0          0          0
+          potted plant         86        161          0          0          0          0
+                   bed         75         88          0          0          0          0
+          dining table        255        356          0          0          0          0
+                toilet         80        103          0          0          0          0
+                    tv         93        143          0          0          0          0
+                laptop         81        107          0          0          0          0
+                 mouse         41         51          0          0          0          0
+                remote         73        140          0          0          0          0
+              keyboard         46         70          0          0          0          0
+            cell phone        108        132          0          0          0          0
+             microwave         24         25          0          0          0          0
+                  oven         45         61          0          0          0          0
+               toaster          6          7          0          0          0          0
+                  sink         83         93          0          0          0          0
+          refrigerator         41         55          0          0          0          0
+                  book        117        563          0          0          0          0
+                 clock        100        121          0          0          0          0
+                  vase         65        138          0          0          0          0
+              scissors         14         19          0          0          0          0
+            teddy bear         44        104          0          0          0          0
+            hair drier          4          4          0          0          0          0
+            toothbrush         16         27          0          0          0          0
+                   0_B        112        116      0.999      0.991      0.995      0.989
+                   0_W        117        120      0.991       0.95      0.994      0.988
+                   1_B        119        123      0.984      0.973      0.994      0.993
+                   1_W        119        120      0.992      0.988      0.995      0.991
+                   2_B        111        113          1      0.986      0.995      0.994
+                   2_W        111        114      0.994      0.991      0.995      0.994
+                   3_B         95         96      0.979       0.97      0.984      0.982
+                   3_W        106        108      0.979      0.972      0.994      0.993
+                   4_W        115        117      0.991      0.986      0.995      0.994
+                   5_W        117        121          1      0.973      0.995      0.991
+                   6_W        109        112      0.991      0.959      0.994      0.991
+                   7_W        105        107      0.988      0.981      0.995      0.993
+                   8_W        115        115      0.992      0.983      0.995       0.99
+                   9_W        131        137          1      0.985      0.994      0.991
+                   A_B        108        108      0.991      0.975      0.995      0.992
+                   A_W        101        104       0.99      0.971      0.975      0.974
+                   B_B        118        119          1      0.975      0.995      0.989
+                   B_W        109        110      0.982      0.983      0.995      0.992
+                   C_B        116        118       0.99      0.992      0.995      0.992
+                   C_W        125        127      0.998      0.992      0.995      0.995
+                   D_B        111        112      0.991      0.936      0.993      0.987
+                   D_W        121        124      0.996      0.992      0.995      0.991
+                   E_B        113        117      0.991      0.966      0.984      0.977
+                   E_W        132        132      0.996      0.985      0.995      0.992
+                   F_B        123        128      0.984      0.963      0.994      0.991
+                   F_W        118        120      0.985      0.992      0.995      0.995
+                   G_B        130        130      0.987      0.985      0.995      0.994
+                   G_W        113        117      0.997      0.966      0.994       0.99
+                   H_B         97         98      0.996      0.949      0.974       0.97
+                   H_W        116        117      0.995      0.974      0.995      0.991
+                   I_B         92         93          1      0.946      0.984      0.981
+                   I_W        122        123      0.992      0.968      0.994      0.993
+                   J_B        107        109          1      0.952      0.993      0.991
+                   J_W        110        110          1      0.988      0.995      0.995
+                   K_B        115        115      0.983      0.978      0.995      0.989
+                   K_W        120        125      0.992       0.96      0.984      0.984
+                   L_B        112        112      0.995      0.991      0.995      0.989
+                   L_W        118        121       0.99          1      0.995      0.994
+                   M_B        107        110       0.99      0.973      0.994      0.992
+                   M_W        118        120      0.997       0.95      0.992      0.986
+                   N_B         95         96          1      0.965      0.994      0.992
+                   N_W        110        111      0.964      0.969      0.984      0.983
+                   O_B        114        117      0.977      0.966      0.993      0.986
+                   O_W        105        113      0.975      0.965      0.994      0.992
+                   P_B        118        120      0.993      0.992      0.995      0.993
+                   P_W        123        126      0.989      0.968      0.985      0.985
+                   Q_B        114        115      0.982      0.926      0.994      0.989
+                   Q_W        121        123      0.984      0.974      0.994      0.991
+                   R_B         99         99      0.995       0.97      0.985      0.985
+                   R_W        108        108      0.998      0.981      0.994      0.993
+                   S_B        108        111      0.979      0.964      0.994      0.993
+                   S_W        125        126          1      0.982      0.995      0.995
+                   T_B         91         94      0.983      0.968      0.984      0.979
+                   T_W        126        128      0.998      0.984      0.995      0.991
+                   U_B        125        126      0.992      0.976      0.985      0.978
+                   U_W        117        118      0.991      0.976      0.995      0.993
+                   V_B        106        110          1      0.961      0.985      0.981
+                   V_W        107        111          1      0.987      0.995      0.989
+                   W_B        118        119      0.996      0.983      0.995       0.99
+                   W_W        107        108      0.998      0.963      0.994      0.983
+                   X_B        116        117      0.989      0.974      0.984      0.982
+                   X_W        101        104      0.996       0.99      0.995      0.993
+                   Y_B        112        114      0.986      0.974      0.994      0.988
+                   Y_W        110        111       0.99      0.938      0.994      0.992
+                   Z_B        120        122          1      0.935      0.995      0.993
+                   Z_W        125        129      0.994      0.969      0.994      0.994
+                   
+Speed: 0.0ms preprocess, 0.2ms inference, 0.0ms loss, 0.1ms postprocess per image
+Results saved to /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2
+
+Training complete. Best model saved in /mnt/HDD1/Project_Code/YOLO26_Retrain_Cubes/runs/obb/runs/coco_obb_100ep-2
