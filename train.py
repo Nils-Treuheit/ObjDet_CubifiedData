@@ -1,15 +1,978 @@
 #!/usr/bin/env python3
-"""Train a YOLO26 model on a custom detection dataset with optional on-the-fly cube augmentation."""
+"""
+Train YOLO26 OBB on COCO + DOTAv1 + cubes.
+
+Three architectures via --arch:
+  standard  Delegates to ultralytics' native trainer (DetectionTrainer/OBBTrainer).
+            Good for baselines and ablations. Uses a single dataset source.
+  unified   Single OBB26 head predicting 161 classes (COCO 0-79, DOTA 80-94, cubes 95-160).
+            The simplest fusion: one model, one loss, one forward pass.
+            Starts from COCO-pretrained YOLO26; backbone is reused, head is replaced.
+  moe       Dual OBB26 heads (normal 95 cls, cube 66 cls) + a learned gate conv.
+            Each head specialises; the gate routes objects per-image.
+            More parameters, more flexible, but harder to train.
+
+Why three separate training loops instead of a unified forward?
+  Each arch returns different outputs from model() and consumes different targets:
+  - unified:  model(imgs) → single pred dict → one E2ELoss
+  - moe:      model(imgs) → {"normal": ..., "cube": ..., "gate_logit": ...}
+              → separate losses for each head + BCE gate loss
+  A unified fn would be full of conditionals; three explicit branches are clearer.
+
+Why MoEDataset instead of ultralytics' built-in dataset?
+  We need (a) joint COCO + DOTA image interleaving, (b) on-the-fly cubification
+  that applies BEFORE mosaic/mixup, (c) scheduled augmentation strength ramp.
+  Ultralytics' dataset doesn't support any of these.
+
+Why focal gamma + weight decay cosine annealing?
+  High gamma (3.0) early in training focuses on hard examples; low gamma (1.0)
+  later is closer to standard CE.  WD annealing prevents overfitting early when
+  augmented dataset is small, then relaxes to let the model fit fine details.
+  Cosine shape matches the LR schedule for consistency.
+"""
 
 import argparse
+import hashlib
+import math
+import pickle
+import random
+import sys
+import time
 from pathlib import Path
 
+import cv2
+import numpy as np
 import torch
+from tqdm import tqdm
+import torch.nn as nn
 import yaml
+from torch.utils.data import DataLoader, Dataset
 from ultralytics import YOLO
-from ultralytics.models.yolo.detect.train import DetectionTrainer
-from ultralytics.models.yolo.obb.train import OBBTrainer
+from ultralytics.data.augment import (
+    Compose,
+    Format,
+    LetterBox,
+    RandomFlip,
+)
+from ultralytics.nn.modules import OBB26
+from ultralytics.utils import IterableSimpleNamespace
+from ultralytics.utils.loss import E2ELoss
+from ultralytics.utils.ops import xyxyxyxy2xywhr
 
+from datasets.coco_loader import inject_coco_labels
+from datasets.cube_augmenter import OnTheFlyCubeAugmentation
+from datasets.dota_loader import inject_dota_labels
+from models.losses import BalancedFocalOBBLoss, compute_instance_weights
+from models.moe_model import SingleHeadOBB, MoEYOLO, LossModel
+
+# ---------------------------------------------------------------------------
+# 1. Image-list builder: collect COCO + DOTA training images with labels
+# ---------------------------------------------------------------------------
+
+DOTA_CLASSES = [
+    "plane", "ship", "storage-tank", "baseball-diamond", "tennis-court",
+    "basketball-court", "ground-track-field", "harbor", "bridge",
+    "large-vehicle", "small-vehicle", "helicopter", "roundabout",
+    "soccer-ball-field", "swimming-pool",
+]
+DOTA_NAME_TO_ID = {n: i for i, n in enumerate(DOTA_CLASSES)}
+DOTA_OFFSET = 80
+
+
+def _load_coco_json_labels(json_path):
+    import json
+    with open(json_path) as f:
+        coco = json.load(f)
+    name_to_id = {}
+    id_to_img = {}
+    for img in coco["images"]:
+        name_to_id[img["file_name"]] = img["id"]
+        id_to_img[img["id"]] = img
+    sorted_cats = sorted(coco["categories"], key=lambda c: c["id"])
+    cat_map = {cat["id"]: i for i, cat in enumerate(sorted_cats)}
+    img_to_anns = {}
+    for ann in coco["annotations"]:
+        cls_id = cat_map.get(ann["category_id"])
+        if cls_id is None:
+            continue
+        x, y, w, h = ann["bbox"]
+        seg = ann.get("segmentation")
+        if isinstance(seg, list) and len(seg) > 0 and isinstance(seg[0], list):
+            seg = seg[0]
+        else:
+            seg = None
+        img_to_anns.setdefault(ann["image_id"], []).append((cls_id, x, y, w, h, seg))
+    return name_to_id, id_to_img, img_to_anns, cat_map
+
+
+def _load_dota_txt_labels(ann_dir):
+    ann_dir = Path(ann_dir)
+    img_to_anns = {}
+    for ann_file in sorted(ann_dir.glob("*.txt")):
+        img_name = f"{ann_file.stem}.png"
+        lines = ann_file.read_text().strip().splitlines()
+        entries = []
+        for line in lines:
+            parts = line.strip().split()
+            if len(parts) < 9:
+                continue
+            x1, y1, x2, y2, x3, y3, x4, y4 = map(float, parts[:8])
+            cls_name = parts[8]
+            cls_id = DOTA_NAME_TO_ID.get(cls_name)
+            if cls_id is None:
+                continue
+            entries.append((cls_id + DOTA_OFFSET, x1, y1, x2, y2, x3, y3, x4, y4))
+        if entries:
+            img_to_anns[img_name] = entries
+    return img_to_anns
+
+
+def _corners2obb4(corners):
+    """Convert [x1,y1,x2,y2,x3,y3,x4,y4] to normalized 4-corner (4,2) array."""
+    return np.array(corners, dtype=np.float32).reshape(4, 2)
+
+
+def _parse_4pt_corners(label_row):
+    """Extract 4 corners from a label row like [cls, x1,y1,x2,y2,x3,y3,x4,y4]"""
+    return np.array(label_row[1:], dtype=np.float32).reshape(4, 2)
+
+
+def build_image_list(coco_cfg, dota_cfg):
+    """Return list of dicts with keys: im_file, img_h, img_w, obb_labels (N,9).
+    
+    obb_labels: [cls, x1_n, y1_n, ..., x4_n, y4_n] normalized 0-1.
+    COCO cls 0–79; DOTA cls 80–94.
+    """
+    records = []
+    img_exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
+
+    # ---- COCO ----
+    coco_root = Path(coco_cfg.get("path", "."))
+    coco_train = coco_root / "train2017"
+    coco_ann = coco_root / "annotations" / "instances_train2017.json"
+    if coco_train.exists() and coco_ann.exists():
+        name_to_id, id_to_img, img_to_anns, cat_map = _load_coco_json_labels(str(coco_ann))
+        count = 0
+        for im_file in sorted(coco_train.iterdir()):
+            if im_file.suffix.lower() not in img_exts:
+                continue
+            img_id = name_to_id.get(im_file.name)
+            if img_id is None:
+                continue
+            img_info = id_to_img[img_id]
+            h, w = img_info["height"], img_info["width"]
+            anns = img_to_anns.get(img_id, [])
+            obb_rows = []
+            for item in anns:
+                cls_id, x, y, bw, bh = item[:5]
+                seg = item[5] if len(item) > 5 else None
+                if seg is not None and len(seg) >= 6:
+                    pts = np.array(seg, dtype=np.float32).reshape(-1, 2)
+                    rect = cv2.minAreaRect(pts)
+                    box = cv2.boxPoints(rect)
+                    box[:, 0] /= w
+                    box[:, 1] /= h
+                    x1_n, y1_n = box[0]
+                    x2_n, y2_n = box[1]
+                    x3_n, y3_n = box[2]
+                    x4_n, y4_n = box[3]
+                else:
+                    x1_n = x / w
+                    y1_n = y / h
+                    x2_n = (x + bw) / w
+                    y2_n = y / h
+                    x3_n = (x + bw) / w
+                    y3_n = (y + bh) / h
+                    x4_n = x / w
+                    y4_n = (y + bh) / h
+                obb_rows.append([float(cls_id), x1_n, y1_n, x2_n, y2_n, x3_n, y3_n, x4_n, y4_n])
+            if obb_rows:
+                records.append({
+                    "im_file": str(im_file),
+                    "img_h": h,
+                    "img_w": w,
+                    "obb_labels": np.array(obb_rows, dtype=np.float32),
+                })
+                count += 1
+        print(f"COCO: {count} images with labels")
+
+    # ---- DOTA ----
+    dota_root = Path(dota_cfg.get("path", "."))
+    dota_train = dota_root / "train" / "images"
+    dota_ann = dota_root / "train" / "annotations" / "version1.0"
+    if dota_train.exists() and dota_ann.exists():
+        img_to_anns = _load_dota_txt_labels(dota_ann)
+        count = 0
+        for im_file in sorted(dota_train.iterdir()):
+            if im_file.suffix.lower() not in img_exts:
+                continue
+            anns = img_to_anns.get(im_file.name, [])
+            if not anns:
+                continue
+            img = cv2.imread(str(im_file))
+            if img is None:
+                continue
+            h, w = img.shape[:2]
+            obb_rows = []
+            for cls_id, x1, y1, x2, y2, x3, y3, x4, y4 in anns:
+                obb_rows.append([
+                    float(cls_id),
+                    x1 / w, y1 / h, x2 / w, y2 / h,
+                    x3 / w, y3 / h, x4 / w, y4 / h,
+                ])
+            if obb_rows:
+                records.append({
+                    "im_file": str(im_file),
+                    "img_h": h,
+                    "img_w": w,
+                    "obb_labels": np.array(obb_rows, dtype=np.float32),
+                })
+                count += 1
+        print(f"DOTA: {count} images with labels")
+
+    print(f"Total: {len(records)} images")
+    return records
+
+
+def build_cached_image_list(coco_cfg, dota_cfg, cache_dir="datasets/.cache", rebuild=False):
+    """Build or load cached joint COCO+DOTAv1 image list.
+
+    The records are pickled to disk so subsequent runs start instantly.
+    The cache key is derived from the data YAML paths so it invalidates when
+    you change data sources.
+    """
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    coco_path = Path(coco_cfg.get("path", "."))
+    dota_path = Path(dota_cfg.get("path", "."))
+    key_str = f"{coco_path.resolve()}:{dota_path.resolve()}"
+    cache_hash = hashlib.md5(key_str.encode()).hexdigest()[:12]
+    cache_path = cache_dir / f"joint_records_{cache_hash}.pkl"
+
+    if cache_path.exists() and not rebuild:
+        print(f"Loading cached records from {cache_path}...", end="", flush=True)
+        t0 = time.time()
+        with open(cache_path, "rb") as f:
+            records = pickle.load(f)
+        print(f"\rLoaded {len(records)} cached records ({time.time()-t0:.1f}s)")
+        return records
+
+    print(f"\rBuilding joint COCO+DOTAv1 records (cache miss)...")
+    records = build_image_list(coco_cfg, dota_cfg)
+    t0 = time.time()
+    with open(cache_path, "wb") as f:
+        pickle.dump(records, f)
+    print(f"Cached {len(records)} records to {cache_path} ({time.time()-t0:.1f}s)")
+    return records
+
+
+# ---------------------------------------------------------------------------
+# 2. MoE Dataset
+# ---------------------------------------------------------------------------
+
+class MoEDataset(Dataset):
+    """Yields augmented image + labels. Mode ``unified`` returns single cls/bboxes
+    (0–160); mode ``moe`` splits into normal (0–94) and cube (0–65 after shift).
+
+    Augmentation pipeline (when *augment=True*):
+
+       cube_aug → [Mosaic] → [MixUp] → RandomPerspective → HSV → flip
+                ↑                             ↑
+          per-image base              replaces manual letterbox
+
+    Probabilities ramp linearly from 0 at *aug_start_epoch* to
+    full values at *aug_end_epoch* — call ``set_epoch(epoch)`` each epoch.
+    """
+
+    def __init__(self, records, cube_aug, imgsz=640, augment=True,
+                 aug_start_epoch=10, aug_end_epoch=150, mode="unified"):
+        self.records = records
+        self.cube_aug = cube_aug
+        self.imgsz = imgsz
+        self.augment = augment
+        self.aug_start_epoch = aug_start_epoch
+        self.aug_end_epoch = aug_end_epoch
+        self.mode = mode
+        self.epoch = 0
+        self._pf = 0.0
+
+    def set_epoch(self, epoch):
+        """Update epoch — recomputes augmentation probabilities and cube_p ramp.
+
+        Why a ramp?  Early epochs: weak augmentation lets the model learn basic
+        COCO/DOTA OBB before being exposed to composited characters and aggressive
+        transforms.  Late epochs: full augmentation maximises generalisation.
+
+        _pf is the linear interpolation factor [0, 1] over the augmentation window.
+        It controls:
+          - Mosaic probability     (pf × 0.75)
+          - MixUp probability      (pf × 0.5)
+          - Perspective translate  (pf × 0.1)
+          - Perspective scale      (pf × 0.4)
+          - HSV jitter             (pf × [h_gain, s_gain, v_gain])
+          - Cube aug probability   (0.33 + pf × 0.42)
+        """
+        self.epoch = epoch
+        if epoch <= self.aug_start_epoch:
+            self._pf = 0.0
+        elif epoch >= self.aug_end_epoch:
+            self._pf = 1.0
+        else:
+            self._pf = (epoch - self.aug_start_epoch) / (self.aug_end_epoch - self.aug_start_epoch)
+        # Cube aug starts at 0.33 so some cubes appear even in early epochs
+        # (avoiding zero cube exposure), then ramps to 0.75 so the model sees
+        # cubes frequently but not every batch (maintaining normal-object context).
+        CUBE_P_MIN = 0.33
+        CUBE_P_MAX = 0.75
+        self.cube_aug.p = CUBE_P_MIN + self._pf * (CUBE_P_MAX - CUBE_P_MIN)
+
+    def __len__(self):
+        return len(self.records)
+
+    def __getitem__(self, idx):
+        rec = self.records[idx]
+        img = cv2.imread(rec["im_file"])
+        if img is None:
+            raise FileNotFoundError(f"Cannot read {rec['im_file']}")
+        h, w = img.shape[:2]
+
+        labels9 = rec["obb_labels"].copy()
+
+        # ── Step 1: cube augmentation (always, base of everything) ──────
+        # Cubification happens BEFORE geometric transforms (mosaic, perspective, flip).
+        # This is intentional: composited characters undergo the same spatial distortions
+        # as real objects, making the cube classifier robust to scale/rotation/position.
+        # The cube_aug.p is ramped 0.33→0.75 via set_epoch() over the augmentation window.
+        img, labels9 = self.cube_aug(img, labels9)
+
+        if self.augment:
+            # ── Step 2: Mosaic (combine 4 cubified images) ────────────
+            if self._pf > 0 and random.random() < self._pf * 0.75:
+                img, labels9 = self._mosaic4(img, labels9, idx)
+
+            # ── Step 3: MixUp (alpha blend second cubified image) ────
+            if self._pf > 0 and random.random() < self._pf * 0.5:
+                img, labels9 = self._mixup(img, labels9)
+
+            # ── Step 4: Random Perspective (replaces manual letterbox) ─
+            #   scale 0.6×–1.4×, translate ±10%, shear ±3°, no rotation
+            img, labels9 = self._random_perspective(
+                img, labels9,
+                degrees=0,
+                translate=0.1 * self._pf,
+                scale=0.4 * self._pf,
+                shear=3.0 * self._pf,
+                perspective=0.0,
+            )
+
+            # ── Step 5: HSV jitter ──────────────────────────────────────
+            if self._pf > 0 and random.random() < self._pf:
+                img = self._hsv_jitter(img, h_gain=0.015 * self._pf,
+                                       s_gain=0.7 * self._pf, v_gain=0.4 * self._pf)
+
+            # ── Step 6: Random horizontal flip ──────────────────────────
+            if random.random() < 0.5:
+                img = np.fliplr(img).copy()
+                labels9 = self._fliplr_labels(labels9, self.imgsz)
+        else:
+            # Validation: deterministic letterbox + adjust labels
+            img, labels9 = self._letterbox_transform(img, labels9)
+
+        # Normalise image to float CHW tensor
+        img_tensor = torch.from_numpy(img.transpose(2, 0, 1).astype(np.float32) / 255.0)
+
+        if self.mode == "unified":
+            bboxes = self._to_xywhr(labels9) if len(labels9) > 0 else np.empty((0, 5), dtype=np.float32)
+            cls = labels9[:, 0:1].copy() if len(labels9) > 0 else np.empty((0, 1), dtype=np.float32)
+            return {
+                "img": img_tensor,
+                "cls": torch.from_numpy(cls),
+                "bboxes": torch.from_numpy(bboxes),
+                "im_file": rec["im_file"],
+            }
+        else:  # moe — split normal (0–94) vs cube (95–160 → 0–65)
+            CUBE_OFFSET = 95
+            if len(labels9) > 0:
+                cube_mask = labels9[:, 0] >= CUBE_OFFSET
+                normal_9 = labels9[~cube_mask]
+                cube_9 = labels9[cube_mask].copy()
+                if len(cube_9) > 0:
+                    cube_9[:, 0] -= CUBE_OFFSET
+            else:
+                normal_9 = np.empty((0, 9), dtype=np.float32)
+                cube_9 = np.empty((0, 9), dtype=np.float32)
+            has_cubes = len(cube_9) > 0
+            normal_bboxes = self._to_xywhr(normal_9) if len(normal_9) > 0 else np.empty((0, 5), dtype=np.float32)
+            normal_cls = normal_9[:, 0:1].copy() if len(normal_9) > 0 else np.empty((0, 1), dtype=np.float32)
+            cube_bboxes = self._to_xywhr(cube_9) if len(cube_9) > 0 else np.empty((0, 5), dtype=np.float32)
+            cube_cls = cube_9[:, 0:1].copy() if len(cube_9) > 0 else np.empty((0, 1), dtype=np.float32)
+            return {
+                "img": img_tensor,
+                "normal_cls": torch.from_numpy(normal_cls),
+                "normal_bboxes": torch.from_numpy(normal_bboxes),
+                "cube_cls": torch.from_numpy(cube_cls),
+                "cube_bboxes": torch.from_numpy(cube_bboxes),
+                "has_cubes": torch.tensor(has_cubes, dtype=torch.float32),
+                "im_file": rec["im_file"],
+            }
+
+    # ── legacy helpers (kept for validation path) ──────────────────────
+
+    def _letterbox(self, img, target_sz):
+        h, w = img.shape[:2]
+        scale = target_sz / max(h, w)
+        new_w, new_h = int(w * scale), int(h * scale)
+        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        pad_w = (target_sz - new_w) // 2
+        pad_h = (target_sz - new_h) // 2
+        canvas = np.full((target_sz, target_sz, 3), 114, dtype=np.uint8)
+        canvas[pad_h:pad_h + new_h, pad_w:pad_w + new_w] = resized
+        return canvas, (new_w, new_h), (pad_w, pad_h), scale
+
+    def _fliplr_labels(self, labels9, _img_w_unused):
+        if len(labels9) == 0:
+            return labels9
+        flipped = labels9.copy()
+        for i in range(4):
+            flipped[:, 1 + i * 2] = 1.0 - labels9[:, 1 + i * 2]
+        for i in range(len(flipped)):
+            x = flipped[i, 1::2].copy()
+            y = flipped[i, 2::2].copy()
+            flipped[i, 1::2] = [x[3], x[2], x[1], x[0]]
+            flipped[i, 2::2] = [y[3], y[2], y[1], y[0]]
+        return flipped
+
+    def _to_xywhr(self, labels9):
+        if len(labels9) == 0:
+            return np.empty((0, 5), dtype=np.float32)
+        corners = labels9[:, 1:].reshape(-1, 8).astype(np.float32)
+        with torch.no_grad():
+            xywhr = xyxyxyxy2xywhr(torch.from_numpy(corners)).numpy()
+        return xywhr
+
+    def _letterbox_transform(self, img, labels9):
+        """Letterbox + label adjustment (for validation)."""
+        img_out, (new_w, new_h), (pad_w, pad_h), scale = self._letterbox(img, self.imgsz)
+        orig_w, orig_h = img.shape[1], img.shape[0]
+        if len(labels9) > 0:
+            labels9 = self._adjust_labels(labels9, orig_w, orig_h, new_w, new_h, pad_w, pad_h, scale)
+        return img_out, labels9
+
+    def _adjust_labels(self, labels9, orig_w, orig_h, new_w, new_h, pad_w, pad_h, scale):
+        if len(labels9) == 0:
+            return labels9
+        adjusted = labels9.copy()
+        for i in range(4):
+            adjusted[:, 1 + i * 2] = labels9[:, 1 + i * 2] * orig_w * scale + pad_w
+            adjusted[:, 2 + i * 2] = labels9[:, 2 + i * 2] * orig_h * scale + pad_h
+        target_sz = self.imgsz
+        adjusted[:, 1::2] /= target_sz
+        adjusted[:, 2::2] /= target_sz
+        return adjusted
+
+    # ── New augmentation methods ───────────────────────────────────────
+
+    def _random_perspective(self, img, labels9, degrees=0, translate=0.1,
+                            scale=0.4, shear=3.0, perspective=0.0):
+        """Affine transform (scale, crop, shear, letterbox) → fixed imgsz.
+
+        Closely follows ultralytics' ``RandomPerspective`` but works
+        directly on our ``(N,9)`` OBB corner format.
+        """
+        h, w = img.shape[:2]
+        target = self.imgsz
+
+        # ---- build 3×3 transform matrix ----
+        C = np.eye(3, dtype=np.float32)
+        C[0, 2] = -w / 2.0
+        C[1, 2] = -h / 2.0
+
+        P_mat = np.eye(3, dtype=np.float32)
+        P_mat[2, 0] = random.uniform(-perspective, perspective)
+        P_mat[2, 1] = random.uniform(-perspective, perspective)
+
+        R = np.eye(3, dtype=np.float32)
+        a = random.uniform(-degrees, degrees)
+        s_scale = random.uniform(max(0.3, 1.0 - scale), 1.0 + scale)
+        R[:2] = cv2.getRotationMatrix2D(angle=a, center=(0, 0), scale=s_scale)
+
+        S_mat = np.eye(3, dtype=np.float32)
+        S_mat[0, 1] = math.tan(random.uniform(-shear, shear) * math.pi / 180.0)
+        S_mat[1, 0] = math.tan(random.uniform(-shear, shear) * math.pi / 180.0)
+
+        T_mat = np.eye(3, dtype=np.float32)
+        T_mat[0, 2] = random.uniform(0.5 - translate, 0.5 + translate) * target
+        T_mat[1, 2] = random.uniform(0.5 - translate, 0.5 + translate) * target
+
+        M = T_mat @ S_mat @ R @ P_mat @ C
+
+        # ---- warp image ----
+        if perspective != 0:
+            img_out = cv2.warpPerspective(img, M, (target, target),
+                                          borderValue=(114, 114, 114))
+        else:
+            img_out = cv2.warpAffine(img, M[:2], (target, target),
+                                     borderValue=(114, 114, 114))
+
+        # ---- warp labels ----
+        if len(labels9) == 0:
+            return img_out, labels9
+
+        n = len(labels9)
+        corners = labels9[:, 1:].reshape(-1, 8).astype(np.float32)  # (N,8)
+        xy = np.ones((n * 4, 3), dtype=np.float32)
+        xy[:, :2] = corners.reshape(n * 4, 2)  # (N*4, 2)
+        xy[:, 0] *= w
+        xy[:, 1] *= h
+
+        xy_t = xy @ M.T  # (N*4, 3)
+        if perspective != 0:
+            xy_t = xy_t[:, :2] / xy_t[:, 2:3]
+        else:
+            xy_t = xy_t[:, :2]
+
+        new_corners = xy_t.reshape(n, 4, 2)  # (N, 4, 2)  pixel coords
+
+        # ---- compute original areas (pixel) for filtering ----
+        def _poly_area(pts):
+            xs = pts[:, 0]
+            ys = pts[:, 1]
+            return 0.5 * abs((xs * np.roll(ys, 1) - ys * np.roll(xs, 1)).sum())
+
+        old_c = corners.reshape(n, 4, 2).copy()
+        old_c[:, :, 0] *= w
+        old_c[:, :, 1] *= h
+        old_areas = np.array([_poly_area(p) for p in old_c], dtype=np.float32)
+        pre_clip_areas = np.array([_poly_area(p) for p in new_corners], dtype=np.float32)
+
+        # Clip to image bounds before final area check
+        new_corners[:, :, 0] = new_corners[:, :, 0].clip(0, target - 1)
+        new_corners[:, :, 1] = new_corners[:, :, 1].clip(0, target - 1)
+
+        post_clip_areas = np.array([_poly_area(p) for p in new_corners], dtype=np.float32)
+
+        # Keep if at least 20% of polygon remains inside the image after clipping
+        area_ok = post_clip_areas / (pre_clip_areas + 1e-16) > 0.2
+        area_ok &= post_clip_areas / (old_areas + 1e-16) > 0.02
+
+        xs = new_corners[:, :, 0]
+        ys = new_corners[:, :, 1]
+        wh_ok = (xs.max(1) - xs.min(1) > 2) & (ys.max(1) - ys.min(1) > 2)
+
+        keep = area_ok & wh_ok
+
+        labels9 = labels9[keep].copy()
+        new_corners = new_corners[keep]
+
+        if len(labels9) > 0:
+            new_corners[:, :, 0] /= target
+            new_corners[:, :, 1] /= target
+            labels9[:, 1:] = new_corners.reshape(-1, 8)
+
+        return img_out, labels9
+
+    @staticmethod
+    def _hsv_jitter(img, h_gain=0.015, s_gain=0.7, v_gain=0.4):
+        """HSV colour jitter (copies ultralytics ``augment_hsv``)."""
+        dtype = img.dtype
+        img = img.astype(np.float32) / 255.0
+
+        # Sample gains
+        dh = random.uniform(-h_gain, h_gain)
+        ds = random.uniform(1.0 - s_gain, 1.0 + s_gain)
+        dv = random.uniform(1.0 - v_gain, 1.0 + v_gain)
+
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hsv[..., 0] = (hsv[..., 0] + dh * 180.0) % 180.0   # H [0,180]
+        hsv[..., 1] = (hsv[..., 1] * ds).clip(0, 1)         # S [0,1]
+        hsv[..., 2] = (hsv[..., 2] * dv).clip(0, 1)         # V [0,1]
+
+        img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        return (img * 255.0).clip(0, 255).astype(dtype)
+
+    def _mosaic4(self, img, labels9, idx):
+        """Composite 4 cubified images onto 2× canvas.
+
+        Each image is **independently cubified** first, then arranged in a
+        2×2 grid with a random centre seam.  The canvas is later cropped
+        back to ``imgsz`` by ``_random_perspective``.
+        """
+        s2 = self.imgsz * 2
+        yc = int(random.uniform(self.imgsz * 0.5, self.imgsz * 1.5))
+        xc = int(random.uniform(self.imgsz * 0.5, self.imgsz * 1.5))
+
+        canvas = np.full((s2, s2, 3), 114, dtype=np.uint8)
+        all_lbs = [labels9.copy()]
+
+        source_images = [(img, labels9)]
+        for _ in range(3):
+            ridx = random.randint(0, len(self.records) - 1)
+            rec = self.records[ridx]
+            _im = cv2.imread(rec["im_file"])
+            if _im is None:
+                # Fallback: reuse current image
+                source_images.append((img.copy(), labels9.copy()))
+            else:
+                _lb = rec["obb_labels"].copy()
+                _im, _lb = self.cube_aug(_im, _lb)
+                source_images.append((_im, _lb))
+
+        quadrants = [(0, 0), (0, 1), (1, 0), (1, 1)]
+        for i, ((img_i, lb_i), (qy, qx)) in enumerate(zip(source_images, quadrants)):
+            h_i, w_i = img_i.shape[:2]
+            s = random.uniform(0.5, 1.5) * self.imgsz / max(h_i, w_i)
+            nw, nh = max(1, int(w_i * s)), max(1, int(h_i * s))
+            im_r = cv2.resize(img_i, (nw, nh), interpolation=cv2.INTER_LINEAR)
+
+            if i == 0:
+                x1a, y1a = xc - nw, yc - nh
+            elif i == 1:
+                x1a, y1a = xc, yc - nh
+            elif i == 2:
+                x1a, y1a = xc - nw, yc
+            else:
+                x1a, y1a = xc, yc
+
+            # Compute target region (clamped to canvas) and matching source region
+            x1a_t = max(0, x1a)
+            y1a_t = max(0, y1a)
+            x2a_t = min(s2, x1a + nw)
+            y2a_t = min(s2, y1a + nh)
+
+            x1s = max(0, -x1a)
+            y1s = max(0, -y1a)
+
+            tw = x2a_t - x1a_t
+            th = y2a_t - y1a_t
+            if tw > 0 and th > 0:
+                canvas[y1a_t:y2a_t, x1a_t:x2a_t] = im_r[y1s:y1s + th, x1s:x1s + tw]
+
+            # Offset labels
+            if len(lb_i) > 0:
+                adj = lb_i.copy()
+                offset_x = x1a_t - x1s
+                offset_y = y1a_t - y1s
+                for j in range(4):
+                    adj[:, 1 + j * 2] = lb_i[:, 1 + j * 2] * w_i * s + offset_x
+                    adj[:, 2 + j * 2] = lb_i[:, 2 + j * 2] * h_i * s + offset_y
+                all_lbs.append(adj)
+
+        if len(all_lbs) > 1:
+            cat = np.concatenate([a for a in all_lbs if len(a) > 0], axis=0)
+            cat[:, 1::2] /= s2
+            cat[:, 2::2] /= s2
+            n_orig = len(labels9)  # original count from this image
+            return canvas, cat
+        return canvas, labels9
+
+    def _mixup(self, img, labels9):
+        """Alpha-blend current image with another cubified image."""
+        ridx = random.randint(0, len(self.records) - 1)
+        rec = self.records[ridx]
+        im2 = cv2.imread(rec["im_file"])
+        if im2 is None:
+            return img, labels9
+        lb2 = rec["obb_labels"].copy()
+        im2, lb2 = self.cube_aug(im2, lb2)
+
+        # Resize im2 to match current canvas
+        h, w = img.shape[:2]
+        im2 = cv2.resize(im2, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        r = np.random.beta(8.0, 8.0)  # α ∼ Beta(8,8) → typically ~0.5
+        img = (img * r + im2 * (1 - r)).astype(np.uint8)
+
+        labels9 = np.concatenate([labels9, lb2], axis=0)
+        return img, labels9
+
+
+def make_collate(mode):
+    if mode == "unified":
+        def _collate(batch):
+            imgs = torch.stack([b["img"] for b in batch], 0)
+            cls_list, bboxes_list, batch_idx = [], [], []
+            for i, b in enumerate(batch):
+                nc = b["cls"].shape[0]
+                if nc > 0:
+                    cls_list.append(b["cls"])
+                    bboxes_list.append(b["bboxes"])
+                    batch_idx.append(torch.full((nc,), i, dtype=torch.long))
+            return {
+                "img": imgs,
+                "cls": torch.cat(cls_list, 0) if cls_list else torch.zeros((0, 1)),
+                "bboxes": torch.cat(bboxes_list, 0) if bboxes_list else torch.zeros((0, 5)),
+                "batch_idx": torch.cat(batch_idx, 0) if batch_idx else torch.zeros((0,), dtype=torch.long),
+            }
+        return _collate
+
+    # moe mode
+    def _collate(batch):
+        imgs = torch.stack([b["img"] for b in batch], 0)
+        normal_cls_list, normal_bboxes_list, normal_batch_idx = [], [], []
+        cube_cls_list, cube_bboxes_list, cube_batch_idx = [], [], []
+        for i, b in enumerate(batch):
+            nc = b["normal_cls"].shape[0]
+            if nc > 0:
+                normal_cls_list.append(b["normal_cls"])
+                normal_bboxes_list.append(b["normal_bboxes"])
+                normal_batch_idx.append(torch.full((nc,), i, dtype=torch.long))
+            if b["has_cubes"].item() > 0.5:
+                cc = b["cube_cls"].shape[0]
+                if cc > 0:
+                    cube_cls_list.append(b["cube_cls"])
+                    cube_bboxes_list.append(b["cube_bboxes"])
+                    cube_batch_idx.append(torch.full((cc,), i, dtype=torch.long))
+        normal_batch = {
+            "img": imgs,
+            "cls": torch.cat(normal_cls_list, 0) if normal_cls_list else torch.zeros((0, 1)),
+            "bboxes": torch.cat(normal_bboxes_list, 0) if normal_bboxes_list else torch.zeros((0, 5)),
+            "batch_idx": torch.cat(normal_batch_idx, 0) if normal_batch_idx else torch.zeros((0,), dtype=torch.long),
+        }
+        cube_batch = {
+            "img": imgs,
+            "cls": torch.cat(cube_cls_list, 0) if cube_cls_list else torch.zeros((0, 1)),
+            "bboxes": torch.cat(cube_bboxes_list, 0) if cube_bboxes_list else torch.zeros((0, 5)),
+            "batch_idx": torch.cat(cube_batch_idx, 0) if cube_batch_idx else torch.zeros((0,), dtype=torch.long),
+        }
+        gate_targets = torch.stack([b["has_cubes"] for b in batch], 0)
+        return normal_batch, cube_batch, gate_targets
+    return _collate
+
+
+# ---------------------------------------------------------------------------
+# 3. Training helpers
+# ---------------------------------------------------------------------------
+
+def build_model(base_weights, nc=161, device="cuda"):
+    """Build the unified SingleHeadOBB model from pretrained YOLO26 weights.
+
+    Strategy: load COCO-pretrained detect weights, discard the original head,
+    and attach a fresh OBB26 head with nc=161.  The backbone + neck weights
+    are reused; the new head receives partial weight transfer where shapes
+    match (cv2/cv3/cv4 convs).  This gives us a warm-started backbone without
+    needing OBB-pretrained weights.
+    """
+    from ultralytics.cfg import DEFAULT_CFG_DICT
+
+    print(f"Loading base model from {base_weights}")
+    base = YOLO(base_weights)
+    base_model = base.model
+
+    base_args = dict(base_model.args) if base_model.args else {}
+    hyp = {
+        **DEFAULT_CFG_DICT,
+        "box": 7.5,
+        "cls": 0.5,
+        "dfl": 1.5,
+        "angle": 7.5,
+        **base_args,
+    }
+    base_model.args = IterableSimpleNamespace(**hyp)
+
+    model = SingleHeadOBB(base_model, nc=nc, args=base_model.args)
+    model.to(device)
+    model.bias_init()
+    print(f"Model created: nc={nc}, params={sum(p.numel() for p in model.parameters())}")
+    return model
+
+
+def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda"):
+    """Build the MoE dual-head model from pretrained YOLO26 weights.
+
+    Same backbone-reuse strategy as build_model, but attaches TWO OBB26 heads
+    (normal + cube) plus gate convs.  Each head receives partial weight transfer
+    from the original head.  The gate is randomly initialised — there is no
+    pretrained gate to transfer from.
+
+    The two heads are independent: they have separate cv2/cv3/cv4 convs and
+    separate classification/regression branches.  The gate is a lightweight
+    per-scale conv that learns which head is more confident for a given object.
+    """
+    from ultralytics.cfg import DEFAULT_CFG_DICT
+
+    print(f"Loading base model from {base_weights}")
+    base = YOLO(base_weights)
+    base_model = base.model
+    base_args = dict(base_model.args) if base_model.args else {}
+    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 0.5, "dfl": 1.5, "angle": 7.5, **base_args}
+    base_model.args = IterableSimpleNamespace(**hyp)
+
+    model = MoEYOLO(base_model, nc_normal, nc_cube, args=base_model.args)
+    model.to(device)
+    model.bias_init()
+    print(f"MoE model created: normal nc={nc_normal}, cube nc={nc_cube}, "
+          f"params={sum(p.numel() for p in model.parameters())}")
+    return model
+
+
+
+def compute_alphas_from_records(records, nc, key="obb_labels"):
+    counts = torch.zeros(nc)
+    for rec in records:
+        labels = rec[key]
+        if len(labels) > 0:
+            classes = labels[:, 0].astype(int)
+            for c in classes:
+                if 0 <= c < nc:
+                    counts[c] += 1.0
+    total = counts.sum()
+    if total == 0:
+        return None
+    freq = counts / total
+    inv = 1.0 / (freq.sqrt() + 1e-6)
+    median = inv.median()
+    alpha = (inv / median).clip(0.1, 10.0)
+    if alpha.max() == 0:
+        return None
+    print(f"Class alpha weights: min={alpha.min():.3f}, max={alpha.max():.3f}, "
+          f"median={alpha.median():.3f}, zeros={int((counts==0).sum())}")
+    return alpha
+
+
+def compute_cross_head_weights(n_normal, n_cube):
+    total = n_normal + n_cube
+    if total == 0:
+        return 0.5, 0.5
+    return n_normal / total, n_cube / total
+
+
+def compute_gate_weights(gate_targets):
+    pos = gate_targets.sum()
+    neg = gate_targets.numel() - pos
+    total = pos + neg
+    if pos == 0 or neg == 0:
+        return torch.ones_like(gate_targets, dtype=torch.float32)
+    pos_weight = total / (2 * pos)
+    neg_weight = total / (2 * neg)
+    return torch.where(gate_targets > 0.5, pos_weight, neg_weight)
+
+
+def setup_losses(arch, model, device, alpha=None, label_smoothing=0.0, balance_per_instance=True):
+    """Create criterion(s). For unified → single E2ELoss. For moe → dual + gate.
+
+    Why per-class alpha weights?
+      Class imbalance is extreme: COCO has 80 common classes, DOTA has 15,
+      cubes have 66 — but frequencies vary by orders of magnitude (person vs
+      cube "W_W").  Alpha = 1/sqrt(freq) gives rare classes higher weight
+      without over-suppressing frequent ones.
+
+    Why instance-level balancing (balance_per_instance)?
+      Without it, images with many objects dominate the loss.  Instance
+      balancing normalises each class's contribution by its instance count
+      so each class has equal total influence per batch.
+
+    Why split alpha for MoE?
+      The normal head sees only classes 0-94; its alpha should only reflect
+      those frequencies.  The cube head sees only 0-65 (shifted); it gets
+      the tail of the alpha vector.  Since cubes have roughly uniform
+      frequency, cube_alpha is effectively flat.
+    """
+    def _make_loss(alpha):
+        def _fn(model, **kwargs):
+            return BalancedFocalOBBLoss(model, alpha=alpha, label_smoothing=label_smoothing,
+                                        balance_per_instance=balance_per_instance, **kwargs)
+        return _fn
+
+    if arch == "unified":
+        loss_model = LossModel(model.head, model.stride, model.args)
+        criterion = E2ELoss(loss_model, loss_fn=_make_loss(alpha))
+        return criterion, None, None
+    else:
+        normal_loss_model = model.get_loss_model("normal")
+        cube_loss_model = model.get_loss_model("cube")
+        normal_alpha = alpha[:95] if alpha is not None else None
+        cube_alpha = alpha[95:] if alpha is not None else None
+        normal_criterion = E2ELoss(normal_loss_model, loss_fn=_make_loss(normal_alpha))
+        cube_criterion = E2ELoss(cube_loss_model, loss_fn=_make_loss(cube_alpha))
+        gate_criterion = nn.BCEWithLogitsLoss(reduction="none")
+        return normal_criterion, cube_criterion, gate_criterion
+
+
+def setup_optimizer(moe_model, lr0=0.01, momentum=0.937, weight_decay=0.0005):
+    """MuSGD optimizer (YOLO style)."""
+    params = [p for p in moe_model.parameters() if p.requires_grad]
+    optimizer = torch.optim.SGD(params, lr=lr0, momentum=momentum, weight_decay=weight_decay)
+    return optimizer
+
+
+# ---------------------------------------------------------------------------
+# 4. Validation
+# ---------------------------------------------------------------------------
+
+def validate(arch, model, val_loader, normal_criterion, cube_criterion, gate_criterion, device):
+    model.eval()
+    total_loss = 0.0
+    num_batches = 0
+
+    with torch.no_grad():
+        if arch == "unified":
+            for batch in val_loader:
+                imgs = batch["img"].to(device).float()
+                batch_gpu = {
+                    "img": imgs,
+                    "cls": batch["cls"].to(device, dtype=torch.float32),
+                    "bboxes": batch["bboxes"].to(device, dtype=torch.float32),
+                    "batch_idx": batch["batch_idx"].to(device),
+                }
+                preds = model(imgs)
+                loss_val, _ = normal_criterion(preds, batch_gpu)
+                total_loss += loss_val.sum().item()
+                num_batches += 1
+            return {"loss": total_loss / num_batches}
+        else:  # moe
+            total_normal_loss = 0.0
+            total_cube_loss = 0.0
+            total_gate_loss = 0.0
+            gate_correct = 0
+            gate_total = 0
+            for normal_batch, cube_batch, gate_targets in val_loader:
+                imgs = normal_batch["img"].to(device).float()
+                gate_targets = gate_targets.to(device).view(-1, 1)
+                preds = model(imgs)
+
+                normal_batch_gpu = {
+                    "img": imgs,
+                    "cls": normal_batch["cls"].to(device, dtype=torch.float32),
+                    "bboxes": normal_batch["bboxes"].to(device, dtype=torch.float32),
+                    "batch_idx": normal_batch["batch_idx"].to(device),
+                }
+                normal_loss_val, _ = normal_criterion(preds["normal"], normal_batch_gpu)
+                total_normal_loss += normal_loss_val.sum().item()
+
+                n_cube = cube_batch["cls"].shape[0]
+                if n_cube > 0:
+                    cube_batch_gpu = {
+                        "img": imgs,
+                        "cls": cube_batch["cls"].to(device, dtype=torch.float32),
+                        "bboxes": cube_batch["bboxes"].to(device, dtype=torch.float32),
+                        "batch_idx": cube_batch["batch_idx"].to(device),
+                    }
+                    cube_loss_val, _ = cube_criterion(preds["cube"], cube_batch_gpu)
+                    total_cube_loss += cube_loss_val.sum().item()
+
+                gw = compute_gate_weights(gate_targets)
+                raw_gate_loss = gate_criterion(preds["gate_logit"], gate_targets)
+                gate_loss = (raw_gate_loss * gw).sum() / gw.sum()
+                total_gate_loss += gate_loss.item()
+
+                gate_pred = (preds["gate_logit"].sigmoid() > 0.5).float()
+                gate_correct += (gate_pred == gate_targets).sum().item()
+                gate_total += gate_targets.shape[0]
+                num_batches += 1
+
+            model.train()
+            return {
+                "normal_loss": total_normal_loss / num_batches,
+                "cube_loss": total_cube_loss / num_batches,
+                "gate_loss": total_gate_loss / num_batches,
+                "gate_acc": gate_correct / gate_total if gate_total > 0 else 0.0,
+            }
+
+
+# ---------------------------------------------------------------------------
+# 5. Standard ultralytics training (--arch standard)
+# ---------------------------------------------------------------------------
 
 def _detect_annotation_format(ann_path):
     ap = Path(ann_path)
@@ -17,7 +980,6 @@ def _detect_annotation_format(ann_path):
         return "coco"
     if ap.suffix == "" and ap.exists() and ap.is_dir():
         return "dota"
-    # Try common patterns
     json_path = ap.parent / f"instances_{ap.name}.json"
     if json_path.exists():
         return "coco"
@@ -34,11 +996,9 @@ def _detect_annotation_format(ann_path):
 
 def _get_annotation_path(img_path):
     img_dir = Path(img_path)
-    # COCO: annotations/instances_{dirname}.json
     coco_path = img_dir.parent / "annotations" / f"instances_{img_dir.name}.json"
     if coco_path.exists():
         return str(coco_path), "coco"
-    # DOTA: annotations/version1.0/
     dota_path = img_dir.parent / "annotations" / "version1.0"
     if dota_path.exists():
         return str(dota_path), "dota"
@@ -47,57 +1007,20 @@ def _get_annotation_path(img_path):
 
 def _inject_labels(dataset, ann_path, fmt, use_obb=False):
     if fmt == "coco":
-        from datasets.coco_loader import inject_coco_labels
         inject_coco_labels(dataset, ann_path, use_obb=use_obb)
     elif fmt == "dota":
-        from datasets.dota_loader import inject_dota_labels
         inject_dota_labels(dataset, ann_path)
     from datasets.coco_loader import rewrite_cache
     rewrite_cache(dataset)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Train YOLO26 on custom dataset"
-    )
-    parser.add_argument("--data", type=str, required=True, help="Path to data.yaml")
-    parser.add_argument("--model", type=str, default="yolo26m",
-                        help="Model size (e.g., yolo26n, yolo26m, yolo26n-obb, yolo26s-obb)")
-    parser.add_argument("--task", type=str, default="detect",
-                        choices=["detect", "obb"],
-                        help="Task type (detect=HBB, obb=oriented bbox)")
-    parser.add_argument("--epochs", type=int, default=100, help="Number of epochs")
-    parser.add_argument("--batch", type=int, default=16, help="Batch size")
-    parser.add_argument("--imgsz", type=int, default=640, help="Input image size")
-    parser.add_argument("--device", type=str, default="0",
-                        help="Device (e.g., '0' for GPU 0, 'cpu', '0,1' for multi-GPU)")
-    parser.add_argument("--workers", type=int, default=8, help="Data loading workers")
-    parser.add_argument("--lr", type=float, default=0.01, help="Initial learning rate")
-    parser.add_argument("--momentum", type=float, default=0.937, help="The momentum of the optimizer")
-    parser.add_argument("--resume", action="store_true", help="Resume from last checkpoint")
-    parser.add_argument("--project", type=str, default=None,
-                        help="Output directory (default: runs/)")
-    parser.add_argument("--name", type=str, default=None, help="Experiment name")
-    parser.add_argument("--pretrained", action="store_true", default=True,
-                        help="Start from pretrained weights")
-    parser.add_argument("--freeze", type=int, default=0,
-                        help="Freeze first N backbone layers (0 = no freeze)")
-    parser.add_argument("--patience", type=int, default=50,
-                        help="Early stopping patience (0 = disable)")
-    parser.add_argument("--cube-dir", type=str, default=None,
-                        help="Path to cube dataset for on-the-fly augmentation")
-    parser.add_argument("--class-offset", type=int, default=80,
-                        help="Class ID offset for cube classes (default: 80 for COCO)")
-    parser.add_argument("--debug-pipeline", action="store_true",
-                        help="Run pipeline debug on one image and exit")
-    parser.add_argument("--debug-index", type=int, default=0,
-                        help="Starting batch index for debug pipeline")
-    parser.add_argument("--debug-count", type=int, default=1,
-                        help="Number of batches to process (from --debug-index)")
-    parser.add_argument("--debug-output", type=str, default="debug_info",
-                        help="Output directory for debug pipeline")
-    args = parser.parse_args()
+def train_standard(args):
+    """Standard ultralytics YOLO training (detect or obb), optionally with cube aug."""
+    from ultralytics import YOLO
+    from ultralytics.models.yolo.detect.train import DetectionTrainer
+    from ultralytics.models.yolo.obb.train import OBBTrainer
 
+    use_obb = args.task == "obb"
     models_dir = Path(__file__).parent / "models"
 
     if args.pretrained:
@@ -107,184 +1030,9 @@ def main():
     else:
         weight_path = None
 
-    print(f"Using weights: {weight_path or 'from scratch'}")
-    print(f"Data config:   {args.data}")
-    print(f"Device:        {args.device}")
-    print(f"Batch size:    {args.batch}")
-    print(f"Image size:    {args.imgsz}")
-    print(f"Epochs:        {args.epochs}")
-    if args.cube_dir:
-        print(f"Cube dataset:  {args.cube_dir}")
-        print(f"Class offset:  {args.class_offset}")
-    print()
-
-    # ------------------------------
-    # Debug pipeline mode
-    # ------------------------------
-    if args.debug_pipeline:
-        import copy
-        import tempfile
-        import cv2
-        import numpy as np
-        from ultralytics.data.build import build_yolo_dataset
-        from ultralytics.cfg import DEFAULT_CFG_DICT
-        from ultralytics.utils import IterableSimpleNamespace
-        from datasets.debug_pipeline import (
-            run_pipeline_debug,
-            load_coco_labels_for_image,
-        )
-
-        print("\n=== DEBUG PIPELINE MODE ===")
-
-        data_dict = yaml.safe_load(open(args.data))
-        base = Path(data_dict.get("path", "."))
-        train_rel = data_dict["train"]
-        train_path = (base / train_rel).resolve()
-        names = data_dict.get("names", {})
-
-        ann_file, ann_fmt = _get_annotation_path(train_path)
-
-        img_exts = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
-        all_ims = sorted(
-            p for p in Path(train_path).iterdir()
-            if p.suffix.lower() in img_exts
-        )
-        if not all_ims:
-            raise FileNotFoundError(f"No images found in {train_path}")
-        if args.debug_index >= len(all_ims):
-            raise IndexError(
-                f"debug-index {args.debug_index} out of range "
-                f"(only {len(all_ims)} images in {train_path})"
-            )
-
-        # Debug hyp: real training values for all transforms
-        hyp = IterableSimpleNamespace(**{
-            **DEFAULT_CFG_DICT,
-            "imgsz": args.imgsz,
-            "rect": False,
-            "cache": False,
-            "single_cls": False,
-            "task": args.task,
-            "classes": None,
-            "fraction": 1.0,
-        })
-
-        batch_size = args.batch
-        batch_start = args.debug_index
-        num_batches = args.debug_count
-
-        for batch_idx in range(batch_start, batch_start + num_batches):
-            out_dir = Path(args.debug_output)
-            out_dir.mkdir(parents=True, exist_ok=True)
-
-            img_start = batch_idx * batch_size
-            img_end = min(img_start + batch_size, len(all_ims))
-            batch_ims = all_ims[img_start:img_end]
-
-            if len(batch_ims) < batch_size:
-                print(f"\n  WARNING: only {len(batch_ims)}/{batch_size} images available for batch {batch_idx}")
-            else:
-                print(f"\n--- Batch {batch_idx}: {len(batch_ims)} images ---")
-
-            # Build a batch dataset with all images in this batch
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-                for im in batch_ims:
-                    f.write(str(im) + "\n")
-                tmp_list = f.name
-
-            batch_ds = build_yolo_dataset(
-                hyp, tmp_list, batch=batch_size, data=data_dict,
-                mode="train", rect=False, stride=32,
-            )
-
-            # Inject labels for every image in the batch
-            from ultralytics.utils.instance import Instances
-
-            for img_idx, im_file in enumerate(batch_ims):
-                if ann_fmt == "coco":
-                    raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
-                    if len(raw_labels_np) > 0:
-                        coco_cls = raw_labels_np[:, 0].astype(np.float32)
-                        coco_bboxes = raw_labels_np[:, 1:5].astype(np.float32)
-                        batch_ds.labels[img_idx]["cls"] = coco_cls
-                        batch_ds.labels[img_idx]["bboxes"] = coco_bboxes
-                        batch_ds.labels[img_idx]["instances"] = Instances(
-                            bboxes=coco_bboxes,
-                            bbox_format="xywh",
-                            normalized=True,
-                        )
-
-            if args.cube_dir:
-                from datasets.cube_augmenter import OnTheFlyCubeAugmentation
-                from datasets.cube_dataset import wrap_dataset_with_cubes
-                cube_aug = OnTheFlyCubeAugmentation(
-                    dice_root_dir=args.cube_dir,
-                    class_offset=args.class_offset,
-                    obb_mode=(args.task == "obb"),
-                )
-                batch_ds = wrap_dataset_with_cubes(batch_ds, cube_aug)
-
-            # Process each image in the batch through the full transform pipeline
-            from ultralytics.data.augment import Compose
-
-            def _flatten(tr):
-                if isinstance(tr, Compose):
-                    for sub in tr.tolist():
-                        yield from _flatten(sub)
-                else:
-                    yield tr
-
-            transforms_list = list(_flatten(batch_ds.transforms))
-
-            for img_idx, im_file in enumerate(batch_ims):
-                batch_label = f"batch{batch_idx}_img{img_idx}"
-
-                # Stage 0: original image (native resolution, COCO labels only)
-                raw_img = cv2.imread(str(im_file))
-                if ann_fmt == "coco":
-                    raw_labels_np = load_coco_labels_for_image(str(ann_file), im_file.name)
-                else:
-                    raw_labels_np = np.empty((0, 5), dtype=np.float32)
-
-                # Stage 1: after load_image + cube placement (before YOLO transforms)
-                pre = batch_ds.get_image_and_label(img_idx)
-                print(f"  {batch_label}: {im_file.name} ({len(pre['cls'])} objects after cubification)")
-
-                # Stage 2: apply transforms step by step
-                intermediate = []
-                data = copy.deepcopy(pre)
-                for t in transforms_list:
-                    name = type(t).__name__
-                    try:
-                        data = t(data)
-                    except Exception as e:
-                        print(f"    [SKIP] {name}: {e}")
-                        break
-                    if data is None:
-                        break
-                    intermediate.append((name, copy.deepcopy(data)))
-
-                run_pipeline_debug(
-                    im_file=im_file,
-                    output_dir=out_dir,
-                    raw_img=raw_img,
-                    raw_labels=raw_labels_np,
-                    class_names=names,
-                    pre_transform=pre,
-                    intermediate=intermediate,
-                    batch_label=batch_label,
-                )
-
-            Path(tmp_list).unlink()
-
-        print(f"\nDone. Output in {args.debug_output}/")
-        return
-
-    # ------------------------------
-    # Normal training mode
-    # ------------------------------
-
-    use_obb = args.task == "obb"
+    print(f"Arch: standard | model={args.model} task={args.task}")
+    print(f"Weights: {weight_path or 'from scratch'}")
+    print(f"Data: {args.data} | epochs={args.epochs} batch={args.batch} lr={args.lr}")
 
     data_cfg = yaml.safe_load(open(args.data))
     data_root = Path(data_cfg.get("path", "."))
@@ -302,21 +1050,14 @@ def main():
                              prefix=f"{split}: ")
 
     model = YOLO(weight_path) if weight_path else YOLO(args.model + ".yaml")
-
-    # Patch trainer to inject labels and optionally add cube augmentation
-    from datasets.cube_dataset import wrap_dataset_with_cubes
-
-    if use_obb:
-        TrainerClass = OBBTrainer
-    else:
-        TrainerClass = DetectionTrainer
+    TrainerClass = OBBTrainer if use_obb else DetectionTrainer
 
     orig_build_dataset = TrainerClass.build_dataset
 
     cube_aug = None
     if args.cube_dir:
         from datasets.cube_augmenter import OnTheFlyCubeAugmentation
-
+        from datasets.cube_dataset import wrap_dataset_with_cubes
         cube_aug = OnTheFlyCubeAugmentation(
             dice_root_dir=args.cube_dir,
             class_offset=args.class_offset,
@@ -356,6 +1097,359 @@ def main():
         TrainerClass.build_dataset = orig_build_dataset
 
     print(f"\nTraining complete. Best model saved in {results.save_dir}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Train YOLO26 — standard, unified (161 cls), or MoE (dual head + gate)")
+    parser.add_argument("--arch", type=str, default="unified",
+                        choices=["standard", "unified", "moe"],
+                        help="standard: ultralytics YOLO; unified: single head 161 cls; moe: dual head + gate")
+    # Standard-only args
+    parser.add_argument("--model", type=str, default="yolo26m",
+                        help="Model size for --arch standard (e.g. yolo26m, yolo26m-obb)")
+    parser.add_argument("--task", type=str, default="obb", choices=["detect", "obb"],
+                        help="Task type for --arch standard")
+    parser.add_argument("--momentum", type=float, default=0.937, help="SGD momentum")
+    parser.add_argument("--pretrained", action="store_true", default=True,
+                        help="Start from pretrained weights (standard mode)")
+    parser.add_argument("--freeze", type=int, default=0,
+                        help="Freeze first N backbone layers (standard mode)")
+    parser.add_argument("--patience", type=int, default=50,
+                        help="Early stopping patience (standard mode)")
+    parser.add_argument("--class-offset", type=int, default=80,
+                        help="Cube class offset for --arch standard")
+    parser.add_argument("--debug-pipeline", action="store_true",
+                        help="Run pipeline debug on one image and exit (standard mode)")
+    # Common args
+    parser.add_argument("--data", type=str, default="data/coco.yaml",
+                        help="COCO-style data config (used by all archs)")
+    # Unified/MoE-only args
+    parser.add_argument("--dota-data", type=str, default="data/dota.yaml")
+    parser.add_argument("--weights", type=str, default="models/yolo26m.pt")
+    parser.add_argument("--cube-dir", type=str, default="/mnt/HDD1/Project_Data/classes_full/classes")
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--lr", type=float, default=0.01)
+    parser.add_argument("--wd-start", type=float, default=0.0005, help="Initial weight decay")
+    parser.add_argument("--wd-end", type=float, default=0.0, help="Final weight decay (cos anneal)")
+    parser.add_argument("--device", type=str, default="0")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--project", type=str, default="runs/moe")
+    parser.add_argument("--name", type=str, default=None)
+    parser.add_argument("--resume", type=str, default=None)
+    parser.add_argument("--val-interval", type=int, default=5)
+    parser.add_argument("--cube-p", type=float, default=0.5)
+    parser.add_argument("--rebuild-cache", action="store_true")
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--gamma-start", type=float, default=3.0)
+    parser.add_argument("--gamma-end", type=float, default=1.0)
+    parser.add_argument("--warmup-epochs", type=int, default=3)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--no-inst-balance", action="store_true")
+    parser.add_argument("--aug-start-epoch", type=int, default=10)
+    parser.add_argument("--aug-end-epoch", type=int, default=150)
+    args = parser.parse_args()
+
+    device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device} | arch={args.arch}")
+
+    if args.arch == "standard":
+        train_standard(args)
+        return
+
+
+    if args.name is None:
+        args.name = f"{args.arch}_v1"
+    out_dir = Path(args.project) / args.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "weights").mkdir(exist_ok=True)
+
+    coco_cfg = yaml.safe_load(open(args.data))
+    dota_cfg = yaml.safe_load(open(args.dota_data)) if args.dota_data else None
+    records = build_cached_image_list(coco_cfg, dota_cfg, rebuild=args.rebuild_cache)
+    if not records:
+        print("[ERROR] No training images found!")
+        sys.exit(1)
+
+    random.shuffle(records)
+    val_split = int(0.05 * len(records))
+    train_records = records[val_split:]
+    val_records = records[:val_split]
+    print(f"Train: {len(train_records)}, Val: {len(val_records)}")
+
+    cube_aug = OnTheFlyCubeAugmentation(
+        dice_root_dir=args.cube_dir, class_offset=95, obb_mode=True, p=args.cube_p,
+    )
+    print(f"Cube classes: {len(cube_aug.available_cube_ids)}, p={args.cube_p}")
+
+    # Datasets + loaders
+    collate_fn = make_collate(args.arch)
+    train_ds = MoEDataset(train_records, cube_aug, imgsz=args.imgsz, augment=True,
+                          aug_start_epoch=args.aug_start_epoch,
+                          aug_end_epoch=args.aug_end_epoch, mode=args.arch)
+    val_ds = MoEDataset(val_records, cube_aug, imgsz=args.imgsz, augment=False, mode=args.arch)
+
+    train_loader = DataLoader(
+        train_ds, batch_size=args.batch, shuffle=True,
+        num_workers=args.workers, collate_fn=collate_fn,
+        pin_memory=True, drop_last=True,
+    )
+    val_loader = DataLoader(
+        val_ds, batch_size=args.batch, shuffle=False,
+        num_workers=args.workers, collate_fn=collate_fn,
+        pin_memory=True,
+    )
+
+    # Model
+    if args.arch == "unified":
+        model = build_model(args.weights, nc=161, device=device)
+    else:
+        model = build_moe_model(args.weights, nc_normal=95, nc_cube=66, device=device)
+
+    # Alphas + criterion
+    alpha = compute_alphas_from_records(train_records, nc=161)
+    normal_criterion, cube_criterion, gate_criterion = setup_losses(
+        args.arch, model, device, alpha=alpha,
+        label_smoothing=args.label_smoothing,
+        balance_per_instance=not args.no_inst_balance,
+    )
+
+    # Optimiser
+    optimizer = setup_optimizer(model, lr0=args.lr)
+
+    # LR scheduler
+    def lr_lambda(epoch):
+        if epoch < args.warmup_epochs:
+            return (epoch + 1) / args.warmup_epochs
+        t = epoch - args.warmup_epochs
+        T = max(args.epochs - args.warmup_epochs, 1)
+        return 0.5 * (1 + math.cos(math.pi * t / T))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+    # Resume
+    start_epoch = 0
+    best_val_loss = float("inf")
+    best_gate_acc = 0.0
+    if args.resume:
+        ckpt = torch.load(args.resume, map_location=device)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        start_epoch = ckpt["epoch"] + 1
+        best_val_loss = ckpt.get("best_val_loss", float("inf"))
+        best_gate_acc = ckpt.get("best_gate_acc", 0.0)
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        print(f"Resumed from epoch {start_epoch}")
+
+    # Training loop
+    print(f"arch={args.arch} | {args.epochs} epochs, batch {args.batch}, lr {args.lr}, "
+          f"wd {args.wd_start}→{args.wd_end}, gamma {args.gamma_start}→{args.gamma_end}, "
+          f"label_smoothing={args.label_smoothing}")
+    for epoch in range(start_epoch, args.epochs):
+        frac = epoch / max(args.epochs - 1, 1)
+        # Cosine factor: starts at 1, is ~0.85 at 25%, ~0.5 at 50%, ~0.15 at 75%, 0 at 100%.
+        # This gives a gentle start, faster middle decay, and a plateau at the end.
+        cos_f = (1 + math.cos(math.pi * frac)) / 2
+
+        # ── Cosine-annealed focal gamma ──
+        # High gamma (3.0) early → focuses on hard/misclassified examples.
+        # Low gamma (1.0 → standard BCE) later → lets all examples contribute equally.
+        # Cosine shape avoids an abrupt transition.
+        current_gamma = args.gamma_end + (args.gamma_start - args.gamma_end) * cos_f
+        if args.arch == "unified":
+            normal_criterion.one2many.bce.gamma = current_gamma
+            normal_criterion.one2one.bce.gamma = current_gamma
+        else:
+            for crit in (normal_criterion, cube_criterion):
+                crit.one2many.bce.gamma = current_gamma
+                crit.one2one.bce.gamma = current_gamma
+
+        # ── Cosine-annealed weight decay ──
+        # Higher WD early → regularises when augmented dataset is effectively small
+        # (augmentations are ramping up).  Lower WD later → lets the model fit details.
+        current_wd = args.wd_end + (args.wd_start - args.wd_end) * cos_f
+        for pg in optimizer.param_groups:
+            pg["weight_decay"] = current_wd
+
+        train_ds.set_epoch(epoch)
+        model.train()
+        epoch_start = time.time()
+        epoch_loss = 0.0
+        num_batches = 0
+
+        # ── Training loop: three branches for three architectures ──
+        # Why three?  Each returns different shapes/keys from forward:
+        #   unified : single pred dict → one E2ELoss
+        #   moe     : {"normal", "cube", "gate_logit"} → three losses
+        # A single loop with if/else inside would be messier than three explicit blocks.
+
+        if args.arch == "unified":
+            for batch in train_loader:
+                imgs = batch["img"].to(device).float()
+                preds = model(imgs)
+                batch_gpu = {
+                    "img": imgs,
+                    "cls": batch["cls"].to(device, dtype=torch.float32),
+                    "bboxes": batch["bboxes"].to(device, dtype=torch.float32),
+                    "batch_idx": batch["batch_idx"].to(device),
+                }
+                loss_val, _ = normal_criterion(preds, batch_gpu)
+                total_loss = loss_val.sum()
+
+                if torch.isnan(total_loss).any():
+                    print(f"  [SKIP] NaN at batch {num_batches}", flush=True)
+                    continue
+
+                optimizer.zero_grad()
+                total_loss.backward()
+                any_nan_grad = any(p.grad is not None and torch.isnan(p.grad).any()
+                                   for p in model.parameters())
+                if any_nan_grad:
+                    print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
+                    optimizer.zero_grad()
+                    continue
+
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                optimizer.step()
+                epoch_loss += total_loss.item()
+                num_batches += 1
+
+                if num_batches % 500 == 0:
+                    elapsed = time.time() - epoch_start
+                    print(f"  [{epoch+1}] batch {num_batches}/{len(train_loader)} | "
+                          f"loss={epoch_loss/num_batches:.3f} | γ={current_gamma:.2f} | "
+                          f"{elapsed:.0f}s", flush=True)
+        else:  # moe
+            # MoE forward returns three outputs; each has its own loss.
+            # The gate sees a per-image binary target (0 = normal-only, 1 = has cubes).
+            for normal_batch, cube_batch, gate_targets in train_loader:
+                imgs = normal_batch["img"].to(device).float()
+                gate_targets = gate_targets.to(device).view(-1, 1)
+                n_normal = normal_batch["cls"].shape[0]
+                n_cube = cube_batch["cls"].shape[0]
+                preds = model(imgs)
+
+                normal_batch_gpu = {
+                    "img": imgs,
+                    "cls": normal_batch["cls"].to(device, dtype=torch.float32),
+                    "bboxes": normal_batch["bboxes"].to(device, dtype=torch.float32),
+                    "batch_idx": normal_batch["batch_idx"].to(device),
+                }
+                # ── Normal head loss ──
+                normal_loss_val, _ = normal_criterion(preds["normal"], normal_batch_gpu)
+                normal_loss_sum = normal_loss_val.sum()
+
+                # ── Cube head loss (skip if batch has no cubes) ──
+                if n_cube > 0:
+                    cube_batch_gpu = {
+                        "img": imgs,
+                        "cls": cube_batch["cls"].to(device, dtype=torch.float32),
+                        "bboxes": cube_batch["bboxes"].to(device, dtype=torch.float32),
+                        "batch_idx": cube_batch["batch_idx"].to(device),
+                    }
+                    cube_loss_val, _ = cube_criterion(preds["cube"], cube_batch_gpu)
+                    cube_loss_sum = cube_loss_val.sum()
+                else:
+                    cube_loss_sum = torch.tensor(0.0, device=device)
+
+                # ── Cross-head balancing ──
+                # Weight each head's loss by its instance proportion so neither head
+                # dominates purely because it has more objects.
+                w_normal, w_cube = compute_cross_head_weights(n_normal, n_cube)
+                cross_head_loss = w_normal * normal_loss_sum + w_cube * cube_loss_sum
+
+                # ── Gate loss ──
+                # BCE per image: 0 = only normal objects, 1 = has cubes.
+                # Positive/negative class weights compensate for imbalance.
+                gw = compute_gate_weights(gate_targets)
+                raw_gate_loss = gate_criterion(preds["gate_logit"], gate_targets)
+                gate_loss = (raw_gate_loss * gw).sum() / gw.sum()
+                total_loss = cross_head_loss + gate_loss
+
+                if torch.isnan(total_loss).any():
+                    print(f"  [SKIP] NaN at batch {num_batches}", flush=True)
+                    continue
+
+                optimizer.zero_grad()
+                total_loss.backward()
+                any_nan_grad = any(p.grad is not None and torch.isnan(p.grad).any()
+                                   for p in model.parameters())
+                if any_nan_grad:
+                    print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
+                    optimizer.zero_grad()
+                    continue
+
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                optimizer.step()
+                epoch_loss += total_loss.item()
+                num_batches += 1
+
+                if num_batches % 500 == 0:
+                    elapsed = time.time() - epoch_start
+                    print(f"  [{epoch+1}] batch {num_batches}/{len(train_loader)} | "
+                          f"loss={epoch_loss/num_batches:.3f} | γ={current_gamma:.2f} | "
+                          f"{elapsed:.0f}s", flush=True)
+
+        scheduler.step()
+
+        avg_loss = epoch_loss / num_batches
+        epoch_time = time.time() - epoch_start
+
+        # Validation
+        val_metrics = None
+        if (epoch + 1) % args.val_interval == 0 or epoch == start_epoch:
+            val_metrics = validate(args.arch, model, val_loader,
+                                   normal_criterion, cube_criterion, gate_criterion, device)
+            if args.arch == "unified":
+                val_str = f" | val_loss={val_metrics['loss']:.3f}"
+            else:
+                val_str = (f" | val_norm={val_metrics['normal_loss']:.3f} "
+                           f"val_cube={val_metrics['cube_loss']:.4f} "
+                           f"gate_acc={val_metrics['gate_acc']:.3f}")
+        else:
+            val_str = ""
+
+        wd = optimizer.param_groups[0]["weight_decay"]
+        print(f"Epoch {epoch+1:3d}/{args.epochs} | "
+              f"loss={avg_loss:.3f} | γ={current_gamma:.2f} | "
+              f"lr={optimizer.param_groups[0]['lr']:.6f} | wd={wd:.6f} | "
+              f"{epoch_time:.1f}s{val_str}")
+
+        # Save checkpoints
+        ckpt = {
+            "epoch": epoch,
+            "arch": args.arch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "best_val_loss": best_val_loss,
+            "best_gate_acc": best_gate_acc,
+        }
+        if (epoch + 1) % 10 == 0:
+            torch.save(ckpt, out_dir / "weights" / f"epoch_{epoch+1}.pt")
+
+        if args.arch == "unified":
+            if val_metrics and val_metrics["loss"] < best_val_loss:
+                best_val_loss = val_metrics["loss"]
+                ckpt["best_val_loss"] = best_val_loss
+                torch.save(ckpt, out_dir / "weights" / "best.pt")
+        else:
+            if val_metrics and val_metrics["gate_acc"] > best_gate_acc:
+                best_gate_acc = val_metrics["gate_acc"]
+                ckpt["best_gate_acc"] = best_gate_acc
+                torch.save(ckpt, out_dir / "weights" / "best_gate.pt")
+
+        torch.save(ckpt, out_dir / "weights" / "last.pt")
+
+    torch.save({
+        "epoch": args.epochs - 1,
+        "arch": args.arch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "scheduler_state_dict": scheduler.state_dict(),
+    }, out_dir / "weights" / "last.pt")
+
+    print(f"Training complete. Results in {out_dir}")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""Evaluate trained MoE OBB YOLO26 on COCO+DOTAv1 validation set."""
+"""
+Evaluate YOLO26 OBB on COCO + DOTAv1 + cubes.
+
+Three modes via --arch (matching train.py):
+  standard  Delegates to ultralytics' model.val().
+            Single dataset source, standard metrics.
+  unified   Single-head model (SingleHeadOBB, 161 cls).
+            Decodes from the single head, computes per-class AP.
+  moe       Dual-head model (MoEYOLO, normal + cube heads + gate).
+            Decodes both heads independently, merges results, computes AP
+            across all 161 classes.  The gate is NOT used for filtering;
+            both heads' predictions are merged for evaluation.
+
+Why merge both heads for MoE eval instead of using the gate?
+  The gate is an image-level binary classifier (normal-only vs has-cubes).
+  A false-negative gate (predicts "normal" for a cube image) would discard
+  all cube detections.  Decoding both heads independently and merging gives
+  an upper bound on detection performance.  For production inference, you
+  would apply the gate to save compute by running only one head.
+"""
 
 import argparse
 import random
@@ -17,7 +36,9 @@ from torch.utils.data import DataLoader, Dataset
 
 from datasets.cube_augmenter import OnTheFlyCubeAugmentation
 from models.losses import BalancedFocalOBBLoss
-from models.moe_model import MoEYOLO
+from models.moe_model import SingleHeadOBB, MoEYOLO, LossModel
+from ultralytics import YOLO
+from ultralytics.utils import IterableSimpleNamespace
 from ultralytics.utils.loss import E2ELoss, make_anchors
 from ultralytics.utils.ops import xywhr2xyxyxyxy, xyxyxyxy2xywhr
 from ultralytics.utils.metrics import batch_probiou
@@ -236,7 +257,7 @@ def build_cached_image_list(coco_cfg, dota_cfg, val_only=False, cache_dir="datas
 # ---------------------------------------------------------------------------
 
 class MoEEvalDataset(Dataset):
-    """Validation dataset with optional cube augmentation."""
+    """Validation dataset with optional cube augmentation (single unified labels)."""
 
     def __init__(self, records, imgsz=640, cube_aug=None):
         self.records = records
@@ -254,42 +275,27 @@ class MoEEvalDataset(Dataset):
         h, w = img.shape[:2]
 
         labels9 = rec["obb_labels"].copy()
-        n_orig = len(labels9)
 
-        # Apply cube augmentation (may add cube labels)
+        # Apply cube augmentation
         if self.cube_aug is not None:
             img, labels9 = self.cube_aug(img, labels9)
-
-        n_aug = len(labels9)
-        has_cubes = n_aug > n_orig
 
         # Letterbox
         img_resized, scale, pad = self._letterbox(img, self.imgsz)
         new_w, new_h = int(w * scale), int(h * scale)
         pad_w, pad_h = pad
 
-        # Adjust labels (all at once, then split)
         labels9 = self._adjust_labels(labels9, w, h, new_w, new_h, pad_w, pad_h, scale)
 
         img_tensor = torch.from_numpy(img_resized.transpose(2, 0, 1).astype(np.float32) / 255.0)
 
-        # Separate normal (first n_orig) from cube labels (remaining)
-        orig_9 = labels9[:n_orig]
-        cube_9 = labels9[n_orig:] if has_cubes else np.empty((0, 9), dtype=np.float32)
-
-        normal_bboxes = self._to_xywhr(orig_9) if len(orig_9) > 0 else np.empty((0, 5), dtype=np.float32)
-        normal_cls = orig_9[:, 0:1].copy() if len(orig_9) > 0 else np.empty((0, 1), dtype=np.float32)
-
-        cube_bboxes = self._to_xywhr(cube_9) if len(cube_9) > 0 else np.empty((0, 5), dtype=np.float32)
-        cube_cls = cube_9[:, 0:1].copy() if len(cube_9) > 0 else np.empty((0, 1), dtype=np.float32)
+        bboxes = self._to_xywhr(labels9) if len(labels9) > 0 else np.empty((0, 5), dtype=np.float32)
+        cls = labels9[:, 0:1].copy() if len(labels9) > 0 else np.empty((0, 1), dtype=np.float32)
 
         return {
             "img": img_tensor,
-            "normal_cls": torch.from_numpy(normal_cls),
-            "normal_bboxes": torch.from_numpy(normal_bboxes),
-            "cube_cls": torch.from_numpy(cube_cls),
-            "cube_bboxes": torch.from_numpy(cube_bboxes),
-            "has_cubes": torch.tensor(has_cubes, dtype=torch.float32),
+            "cls": torch.from_numpy(cls),
+            "bboxes": torch.from_numpy(bboxes),
             "im_file": rec["im_file"],
             "orig_hw": (h, w),
             "scale": scale,
@@ -331,34 +337,19 @@ class MoEEvalDataset(Dataset):
 def eval_collate(batch):
     imgs = torch.stack([b["img"] for b in batch], 0)
 
-    # Normal labels
-    normal_cls_list, normal_bboxes_list, normal_batch_idx = [], [], []
+    cls_list, bboxes_list, batch_idx = [], [], []
     for i, b in enumerate(batch):
-        nc = b["normal_cls"].shape[0]
+        nc = b["cls"].shape[0]
         if nc > 0:
-            normal_cls_list.append(b["normal_cls"])
-            normal_bboxes_list.append(b["normal_bboxes"])
-            normal_batch_idx.append(torch.full((nc,), i, dtype=torch.long))
-
-    # Cube labels
-    cube_cls_list, cube_bboxes_list, cube_batch_idx = [], [], []
-    for i, b in enumerate(batch):
-        if b["has_cubes"].item() > 0.5:
-            cc = b["cube_cls"].shape[0]
-            if cc > 0:
-                cube_cls_list.append(b["cube_cls"])
-                cube_bboxes_list.append(b["cube_bboxes"])
-                cube_batch_idx.append(torch.full((cc,), i, dtype=torch.long))
+            cls_list.append(b["cls"])
+            bboxes_list.append(b["bboxes"])
+            batch_idx.append(torch.full((nc,), i, dtype=torch.long))
 
     return {
         "img": imgs,
-        "normal_cls": torch.cat(normal_cls_list, 0) if normal_cls_list else torch.zeros((0, 1)),
-        "normal_bboxes": torch.cat(normal_bboxes_list, 0) if normal_bboxes_list else torch.zeros((0, 5)),
-        "normal_batch_idx": torch.cat(normal_batch_idx, 0) if normal_batch_idx else torch.zeros((0,), dtype=torch.long),
-        "cube_cls": torch.cat(cube_cls_list, 0) if cube_cls_list else torch.zeros((0, 1)),
-        "cube_bboxes": torch.cat(cube_bboxes_list, 0) if cube_bboxes_list else torch.zeros((0, 5)),
-        "cube_batch_idx": torch.cat(cube_batch_idx, 0) if cube_batch_idx else torch.zeros((0,), dtype=torch.long),
-        "has_cubes": torch.stack([b["has_cubes"] for b in batch], 0),
+        "cls": torch.cat(cls_list, 0) if cls_list else torch.zeros((0, 1)),
+        "bboxes": torch.cat(bboxes_list, 0) if bboxes_list else torch.zeros((0, 5)),
+        "batch_idx": torch.cat(batch_idx, 0) if batch_idx else torch.zeros((0,), dtype=torch.long),
         "meta": batch,
     }
 
@@ -521,10 +512,36 @@ def main():
                         help="Cube augmentation probability (default 1.0 for eval)")
     parser.add_argument("--rebuild-cache", action="store_true",
                         help="Force rebuild cached dataset")
+    parser.add_argument("--arch", type=str, default="unified", choices=["standard", "unified", "moe"],
+                        help="Model architecture: unified (single head) or moe (dual heads + gate)")
+
+    parser.add_argument("--task", type=str, default="obb", choices=["detect", "obb"],
+                        help="Task type for --arch standard")
+    parser.add_argument("--model", type=str, default="yolo26m",
+                        help="Model name for --arch standard")
     args = parser.parse_args()
 
     device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
     print(f"[Setup] Device: {device}")
+
+    if args.arch == "standard":
+        # Standard ultralytics validation
+        print(f"[Setup] Running standard YOLO val with model={args.checkpoint} task={args.task}")
+        from ultralytics import YOLO
+        model = YOLO(args.checkpoint)
+        results = model.val(
+            data=args.data,
+            imgsz=args.imgsz,
+            batch=args.batch,
+            device=args.device,
+            conf=args.conf,
+            task=args.task,
+            project=args.project,
+            name=args.name,
+        )
+        print(f"\nValidation complete. Results: {results.save_dir}")
+        return
+
 
     # Load data configs
     print("[Setup] Loading data configs...", end="", flush=True)
@@ -550,7 +567,7 @@ def main():
         from datasets.cube_augmenter import OnTheFlyCubeAugmentation
         cube_aug = OnTheFlyCubeAugmentation(
             dice_root_dir=args.cube_dir,
-            class_offset=0,
+            class_offset=95,
             obb_mode=True,
             p=args.cube_p,
         )
@@ -567,40 +584,107 @@ def main():
     )
     print(f"\r[Setup] Dataset created ({time.time()-t_ds:.1f}s)")
 
-    # Load model
-    print(f"[Setup] Loading checkpoint: {args.checkpoint}...", end="", flush=True)
+    # ---- Model ----
+    print(f"[Setup] Creating {args.arch} model from {args.weights}...", end="", flush=True)
     t_model = time.time()
-    moe_model, ckpt_epoch, best_gate_acc = MoEYOLO.from_checkpoint(
-        args.weights, args.checkpoint,
-        nc_normal=95, nc_cube=66, device=device,
-    )
-    print(f"\r[Setup] Checkpoint loaded: epoch={ckpt_epoch}, gate_acc={best_gate_acc:.4f} ({time.time()-t_model:.1f}s)")
-    moe_model.eval()
+    base = YOLO(args.weights)
+    base_model = base.model
+    base_model.args = IterableSimpleNamespace(**dict(base_model.args or {}))
+    if args.arch == "unified":
+        model = SingleHeadOBB(base_model, nc=161, args=base_model.args)
+    else:
+        model = MoEYOLO(base_model, nc_normal=95, nc_cube=66, args=base_model.args)
+    model.to(device)
+    ckpt = torch.load(args.checkpoint, map_location=device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    ckpt_epoch = ckpt.get("epoch", -1)
+    ckpt_arch = ckpt.get("arch", args.arch)
+    print(f"\r[Setup] Checkpoint loaded: epoch={ckpt_epoch} arch={ckpt_arch} ({time.time()-t_model:.1f}s)")
+    model.eval()
 
     # Loss setup
-    print("[Setup] Building loss functions...", end="", flush=True)
+    print("[Setup] Building loss function...", end="", flush=True)
     t_loss = time.time()
-    normal_loss_model = moe_model.get_loss_model("normal")
-    cube_loss_model = moe_model.get_loss_model("cube")
-    normal_criterion = E2ELoss(normal_loss_model, loss_fn=BalancedFocalOBBLoss)
-    cube_criterion = E2ELoss(cube_loss_model, loss_fn=BalancedFocalOBBLoss)
-    print(f"\r[Setup] Loss functions ready ({time.time()-t_loss:.1f}s)")
+    if args.arch == "unified":
+        loss_model = LossModel(model.head, model.stride, model.args)
+        criterion = E2ELoss(loss_model, loss_fn=BalancedFocalOBBLoss)
+    else:
+        loss_model_normal = LossModel(model.normal_head, model.stride, model.args)
+        criterion_normal = E2ELoss(loss_model_normal, loss_fn=BalancedFocalOBBLoss)
+        loss_model_cube = LossModel(model.cube_head, model.stride, model.args)
+        criterion_cube = E2ELoss(loss_model_cube, loss_fn=BalancedFocalOBBLoss)
+    print(f"\r[Setup] Loss function ready ({time.time()-t_loss:.1f}s)")
     print(f"[Start] Evaluation begins — {len(val_loader)} batches, {len(all_records)} images")
 
     # Evaluation
-    total_normal_loss = 0.0
-    total_cube_loss = 0.0
-    total_gate_loss = 0.0
-    gate_correct = 0
-    gate_total = 0
+    total_loss = 0.0
     num_batches = 0
     n_images = 0
-    n_normal_det = 0
-    n_cube_det = 0
+    n_det = 0
 
     # Detection metrics
-    normal_metrics = OBBMetrics(iou_threshs=[0.50, 0.75])
-    cube_metrics = OBBMetrics(iou_threshs=[0.50, 0.75])
+    metrics = OBBMetrics(iou_threshs=[0.50, 0.75])
+
+    def decode_head_(raw_preds, head, conf_thresh, max_det=300, class_offset=0):
+        """Decode a single head's predictions. Returns boxes_px, scores, cls arrays per image."""
+        if raw_preds is None:
+            return [np.empty((0, 5))] * batch_n, [np.empty((0,))] * batch_n, [np.empty((0,), dtype=int)] * batch_n
+
+        one2one = raw_preds["one2one"]
+        box_dist = one2one["boxes"]
+        scores = one2one["scores"]
+        angle = one2one["angle"]
+        feat_list = one2one["feats"]
+
+        B = box_dist.shape[0]
+        na = box_dist.shape[-1]
+        reg_max = head.reg_max
+
+        box_dist = box_dist.permute(0, 2, 1).contiguous()
+        box_dist = box_dist.view(B, na, 4, reg_max).softmax(-1)
+        proj = torch.arange(reg_max, dtype=box_dist.dtype, device=box_dist.device)
+        pred_dist = box_dist.matmul(proj)
+
+        anchor_points, stride_tensor = make_anchors(feat_list, head.stride, 0.5)
+        pred_angle = angle.permute(0, 2, 1).contiguous()
+        decoded = dist2rbox(pred_dist, pred_angle, anchor_points)
+        decoded = decoded * stride_tensor
+        xywhr_px = torch.cat([decoded, pred_angle], dim=-1)
+
+        scores_sig = scores.sigmoid().permute(0, 2, 1).contiguous()
+
+        out_boxes, out_scores, out_classes = [], [], []
+        for b in range(B):
+            max_scores, max_cls = scores_sig[b].max(dim=-1)
+            mask = max_scores > conf_thresh
+            if not mask.any():
+                out_boxes.append(np.empty((0, 5)))
+                out_scores.append(np.empty((0,)))
+                out_classes.append(np.empty((0,), dtype=int))
+                continue
+            sel_boxes = xywhr_px[b, mask].cpu().numpy()
+            sel_scores = max_scores[mask].cpu().numpy()
+            sel_cls = max_cls[mask].cpu().numpy() + class_offset  # offset for cube head
+
+            order = np.argsort(-sel_scores)[:max_det]
+            out_boxes.append(sel_boxes[order])
+            out_scores.append(sel_scores[order])
+            out_classes.append(sel_cls[order])
+        return out_boxes, out_scores, out_classes
+
+    def merge_dets(boxes_list, scores_list, cls_list):
+        """Merge detections from multiple heads into single arrays."""
+        merged_boxes, merged_scores, merged_cls = [], [], []
+        for b in range(len(boxes_list[0])):
+            boxes = np.concatenate([lst[b] for lst in boxes_list], axis=0)
+            scores = np.concatenate([lst[b] for lst in scores_list], axis=0)
+            cls = np.concatenate([lst[b] for lst in cls_list], axis=0).astype(int)
+            # Sort by score descending
+            order = np.argsort(-scores)[:args.max_det]
+            merged_boxes.append(boxes[order])
+            merged_scores.append(scores[order])
+            merged_cls.append(cls[order])
+        return merged_boxes, merged_scores, merged_cls
 
     print("Running evaluation...")
     t0 = time.time()
@@ -610,193 +694,89 @@ def main():
             batch_meta = batch_data["meta"]
             batch_n = imgs.shape[0]
 
-            # GT for normal head
-            gt_cls = batch_data["normal_cls"].to(device, dtype=torch.float32)
-            gt_bboxes = batch_data["normal_bboxes"].to(device, dtype=torch.float32)
-            gt_batch_idx = batch_data["normal_batch_idx"].to(device)
+            gt_cls = batch_data["cls"].to(device, dtype=torch.float32)
+            gt_bboxes = batch_data["bboxes"].to(device, dtype=torch.float32)
+            gt_batch_idx = batch_data["batch_idx"].to(device)
 
-            # GT for cube head
-            cube_gt_cls = batch_data["cube_cls"].to(device, dtype=torch.float32)
-            cube_gt_bboxes = batch_data["cube_bboxes"].to(device, dtype=torch.float32)
-            cube_gt_batch_idx = batch_data["cube_batch_idx"].to(device)
-
-            # Gate targets
-            gate_targets = batch_data["has_cubes"].to(device).view(-1, 1)
-
-            # Loss computation (use train mode forward)
-            moe_model.train()
-            train_preds = moe_model(imgs)
-
-            normal_batch_gpu = {
+            # ---- Loss ----
+            model.train()
+            train_preds = model(imgs)
+            batch_gpu = {
                 "img": imgs,
                 "cls": gt_cls, "bboxes": gt_bboxes, "batch_idx": gt_batch_idx,
             }
-            normal_loss_val, _ = normal_criterion(train_preds["normal"], normal_batch_gpu)
-            total_normal_loss += normal_loss_val.sum().item()
-
-            if cube_gt_cls.shape[0] > 0:
-                cube_batch_gpu = {
-                    "img": imgs,
-                    "cls": cube_gt_cls, "bboxes": cube_gt_bboxes, "batch_idx": cube_gt_batch_idx,
-                }
-                cube_loss_val, _ = cube_criterion(train_preds["cube"], cube_batch_gpu)
-                total_cube_loss += cube_loss_val.sum().item()
-
-            gate_loss = nn.BCEWithLogitsLoss()(train_preds["gate_logit"], gate_targets)
-            total_gate_loss += gate_loss.item()
-
-            # Gate accuracy
-            gate_pred = (train_preds["gate_logit"].sigmoid() > 0.5).float()
-            gate_correct += (gate_pred == gate_targets).sum().item()
-            gate_total += gate_targets.shape[0]
-
-            moe_model.eval()
-
-            # Decode predictions using dist2rbox for correct rotated centers
-            feats = moe_model.forward_features(imgs)
-            normal_out = moe_model.normal_head(feats)
-            cube_out = moe_model.cube_head(feats)
-
-            # Get raw preds dict from eval output (y, preds)
-            if isinstance(normal_out, tuple):
-                _, normal_raw = normal_out
+            if args.arch == "unified":
+                loss_val, _ = criterion(train_preds, batch_gpu)
+                total_loss += loss_val.sum().item()
             else:
-                normal_raw = None
+                # MoE loss: normal + cube + gate (use training gt partition)
+                gt_cls_flat = gt_cls.view(-1)
+                normal_mask = gt_cls_flat < 95
+                cube_mask = gt_cls_flat >= 95
+                if normal_mask.any():
+                    n_gpu = {k: (v[normal_mask] if k != "img" else v) for k, v in batch_gpu.items()}
+                    n_gpu["cls"] = gt_cls_flat[normal_mask].unsqueeze(1)
+                    n_gpu["bboxes"] = gt_bboxes[normal_mask]
+                    n_gpu["batch_idx"] = gt_batch_idx[normal_mask]
+                    loss_n, _ = criterion_normal(train_preds["normal"], n_gpu)
+                else:
+                    loss_n = torch.tensor(0.0, device=device)
+                if cube_mask.any():
+                    c_gpu = {k: (v[cube_mask] if k != "img" else v) for k, v in batch_gpu.items()}
+                    c_gpu["cls"] = (gt_cls_flat[cube_mask] - 95).unsqueeze(1)
+                    c_gpu["bboxes"] = gt_bboxes[cube_mask]
+                    c_gpu["batch_idx"] = gt_batch_idx[cube_mask]
+                    loss_c, _ = criterion_cube(train_preds["cube"], c_gpu)
+                else:
+                    loss_c = torch.tensor(0.0, device=device)
+                total_loss += loss_n.sum().item() + loss_c.sum().item()
+            model.eval()
 
-            if isinstance(cube_out, tuple):
-                _, cube_raw = cube_out
+            # ---- Decode ----
+            feats = model.forward_features(imgs)
+            if args.arch == "unified":
+                head_out = model.head(feats)
+                boxes, scores, classes = decode_head_(head_out, model.head, args.conf)
             else:
-                cube_raw = None
+                norm_head_out = model.normal_head(feats)
+                cube_head_out = model.cube_head(feats)
+                boxes_n, scores_n, cls_n = decode_head_(norm_head_out, model.normal_head, args.conf, class_offset=0)
+                boxes_c, scores_c, cls_c = decode_head_(cube_head_out, model.cube_head, args.conf, class_offset=95)
+                boxes, scores, classes = merge_dets([boxes_n, boxes_c], [scores_n, scores_c], [cls_n, cls_c])
 
-            def decode_head(raw_preds, head, conf_thresh, max_det=300):
-                """Decode OBB boxes from raw head outputs using dist2rbox.
-                Returns: (boxes_xywhr_norm, scores, classes) per-image lists.
-                """
-                if raw_preds is None:
-                    return [np.empty((0, 5))] * batch_n, [np.empty((0,))] * batch_n, [np.empty((0,), dtype=int)] * batch_n
-
-                # raw_preds is {"one2many": ..., "one2one": ...}
-                one2one = raw_preds["one2one"]
-                box_dist = one2one["boxes"]  # (B, 4*reg_max, na)
-                scores = one2one["scores"]  # (B, nc, na)
-                angle = one2one["angle"]  # (B, 1, na)
-                feat_list = one2one["feats"]
-
-                B = box_dist.shape[0]
-                na = box_dist.shape[-1]
-                reg_max = head.reg_max
-
-                # Apply DFL: softmax + matmul with proj
-                box_dist = box_dist.permute(0, 2, 1).contiguous()  # (B, na, 4*rm)
-                box_dist = box_dist.view(B, na, 4, reg_max).softmax(-1)
-                proj = torch.arange(reg_max, dtype=box_dist.dtype, device=box_dist.device)
-                pred_dist = box_dist.matmul(proj)  # (B, na, 4)
-
-                # Anchors
-                anchor_points, stride_tensor = make_anchors(feat_list, head.stride, 0.5)
-                # anchor_points: (na, 2)
-
-                # Decode using dist2rbox → (B, na, 4) = [cx, cy, w, h] in pixel coords * stride
-                pred_angle = angle.permute(0, 2, 1).contiguous()  # (B, na, 1)
-                decoded = dist2rbox(pred_dist, pred_angle, anchor_points)  # (B, na, 4)
-                decoded = decoded * stride_tensor  # back to pixel coords
-                # xywhr: (B, na, 5) [cx, cy, w, h, angle] in pixel coords
-                xywhr_px = torch.cat([decoded, pred_angle], dim=-1)
-
-                # Scores
-                scores_sig = scores.sigmoid().permute(0, 2, 1).contiguous()  # (B, na, nc)
-
-                # Per-image processing
-                out_boxes, out_scores, out_classes = [], [], []
-                for b in range(B):
-                    # For end2end, use max score per anchor
-                    max_scores, max_cls = scores_sig[b].max(dim=-1)  # (na,)
-                    mask = max_scores > conf_thresh
-                    if not mask.any():
-                        out_boxes.append(np.empty((0, 5)))
-                        out_scores.append(np.empty((0,)))
-                        out_classes.append(np.empty((0,), dtype=int))
-                        continue
-                    sel_boxes = xywhr_px[b, mask].cpu().numpy()
-                    sel_scores = max_scores[mask].cpu().numpy()
-                    sel_cls = max_cls[mask].cpu().numpy()
-
-                    # Sort by score descending, take top-k
-                    order = np.argsort(-sel_scores)[:max_det]
-                    out_boxes.append(sel_boxes[order])
-                    out_scores.append(sel_scores[order])
-                    out_classes.append(sel_cls[order])
-                return out_boxes, out_scores, out_classes
-
-            normal_boxes, normal_scores, normal_classes = decode_head(normal_raw, moe_model.normal_head, args.conf)
-            cube_boxes, cube_scores, cube_classes = decode_head(cube_raw, moe_model.cube_head, args.conf)
-
-            # Per-image processing
+            # ---- Per-image metrics ----
             for b in range(batch_n):
                 meta = batch_meta[b]
                 orig_h, orig_w = meta["orig_hw"]
                 scale = meta["scale"]
                 pad_w, pad_h = meta["pad"]
 
-                # ----- Normal head vs normal GT -----
-                nd_boxes_px = normal_boxes[b]
-                nd_conf = normal_scores[b]
-                nd_cls = normal_classes[b]
+                boxes_px = boxes[b]
+                conf = scores[b]
+                cls = classes[b]
 
-                if len(nd_boxes_px) > 0:
-                    nd_boxes_px[:, 0] = (nd_boxes_px[:, 0] - pad_w) / scale
-                    nd_boxes_px[:, 1] = (nd_boxes_px[:, 1] - pad_h) / scale
-                    nd_boxes_px[:, 2] = nd_boxes_px[:, 2] / scale
-                    nd_boxes_px[:, 3] = nd_boxes_px[:, 3] / scale
-                    nd_boxes_norm = nd_boxes_px.copy()
-                    nd_boxes_norm[:, 0] /= orig_w
-                    nd_boxes_norm[:, 1] /= orig_h
-                    nd_boxes_norm[:, 2] /= orig_w
-                    nd_boxes_norm[:, 3] /= orig_h
-                    n_normal_det += len(nd_boxes_norm)
+                if len(boxes_px) > 0:
+                    boxes_px[:, 0] = (boxes_px[:, 0] - pad_w) / scale
+                    boxes_px[:, 1] = (boxes_px[:, 1] - pad_h) / scale
+                    boxes_px[:, 2] = boxes_px[:, 2] / scale
+                    boxes_px[:, 3] = boxes_px[:, 3] / scale
+                    boxes_norm = boxes_px.copy()
+                    boxes_norm[:, 0] /= orig_w
+                    boxes_norm[:, 1] /= orig_h
+                    boxes_norm[:, 2] /= orig_w
+                    boxes_norm[:, 3] /= orig_h
+                    n_det += len(boxes_norm)
 
                 img_mask = gt_batch_idx.cpu().numpy() == b
                 gtc = gt_cls[img_mask].cpu().numpy()
                 gtb = gt_bboxes[img_mask].cpu().numpy()
-                if len(nd_boxes_px) > 0 or len(gtc) > 0:
-                    normal_metrics.add_batch(
-                        nd_boxes_norm if len(nd_boxes_px) > 0 else np.empty((0, 5)),
-                        nd_conf if len(nd_boxes_px) > 0 else np.empty((0,)),
-                        nd_cls if len(nd_boxes_px) > 0 else np.empty((0,), dtype=int),
+                if len(boxes_px) > 0 or len(gtc) > 0:
+                    metrics.add_batch(
+                        boxes_norm if len(boxes_px) > 0 else np.empty((0, 5)),
+                        conf if len(boxes_px) > 0 else np.empty((0,)),
+                        cls if len(boxes_px) > 0 else np.empty((0,), dtype=int),
                         gtb[:, :5] if len(gtb) > 0 else np.empty((0, 5)),
                         gtc.flatten() if len(gtc) > 0 else np.empty((0,)),
-                        b + batch_idx * batch_n,
-                    )
-
-                # ----- Cube head vs cube GT -----
-                cd_boxes_px = cube_boxes[b]
-                cd_conf = cube_scores[b]
-                cd_cls = cube_classes[b]
-
-                if len(cd_boxes_px) > 0:
-                    cd_boxes_px[:, 0] = (cd_boxes_px[:, 0] - pad_w) / scale
-                    cd_boxes_px[:, 1] = (cd_boxes_px[:, 1] - pad_h) / scale
-                    cd_boxes_px[:, 2] = cd_boxes_px[:, 2] / scale
-                    cd_boxes_px[:, 3] = cd_boxes_px[:, 3] / scale
-                    cd_boxes_norm = cd_boxes_px.copy()
-                    cd_boxes_norm[:, 0] /= orig_w
-                    cd_boxes_norm[:, 1] /= orig_h
-                    cd_boxes_norm[:, 2] /= orig_w
-                    cd_boxes_norm[:, 3] /= orig_h
-                    n_cube_det += len(cd_boxes_norm)
-                else:
-                    cd_boxes_norm = np.empty((0, 5))
-
-                cube_img_mask = cube_gt_batch_idx.cpu().numpy() == b
-                cube_gtc = cube_gt_cls[cube_img_mask].cpu().numpy()
-                cube_gtb = cube_gt_bboxes[cube_img_mask].cpu().numpy()
-                if len(cd_boxes_px) > 0 or len(cube_gtc) > 0:
-                    cube_metrics.add_batch(
-                        cd_boxes_norm if len(cd_boxes_px) > 0 else np.empty((0, 5)),
-                        cd_conf if len(cd_boxes_px) > 0 else np.empty((0,)),
-                        cd_cls if len(cd_boxes_px) > 0 else np.empty((0,), dtype=int),
-                        cube_gtb[:, :5] if len(cube_gtb) > 0 else np.empty((0, 5)),
-                        cube_gtc.flatten() if len(cube_gtc) > 0 else np.empty((0,)),
                         b + batch_idx * batch_n,
                     )
 
@@ -815,45 +795,33 @@ def main():
 
     elapsed = time.time() - t0
 
-    elapsed = time.time() - t0
-
     # Compute metrics
-    normal_summary = normal_metrics.get_summary()
-    cube_summary = cube_metrics.get_summary()
+    summary = metrics.get_summary()
 
     # Subset definitions
     coco_ids = list(range(80))
     dota_ids = list(range(80, 95))
-    cube_ids = list(range(66))
+    cube_ids = list(range(95, 161))
 
     # Reporting
     print()
     print("=" * 70)
-    print("  MoE OBB YOLO26 — Evaluation Results")
+    arch_label = "MoE" if args.arch == "moe" else "Single-Head"
+    print(f"  {arch_label} OBB YOLO26 — Evaluation Results")
     print("=" * 70)
     print()
     print(f"  Checkpoint:     {args.checkpoint}")
     print(f"  Epoch:          {ckpt_epoch}")
+    print(f"  Architecture:   {args.arch}")
     print(f"  Validation set: {n_images} images ({num_batches} batches)")
     print(f"  Time:           {elapsed:.1f}s")
     print()
 
-    # Losses
-    avg_norm = total_normal_loss / max(num_batches, 1)
-    avg_cube = total_cube_loss / max(num_batches, 1)
-    avg_gate = total_gate_loss / max(num_batches, 1)
-    print(f"  Losses:")
-    print(f"    Normal head:  {avg_norm:.4f}")
-    print(f"    Cube head:    {avg_cube:.4f}")
-    print(f"    Gate:         {avg_gate:.4f}")
-    gate_acc = gate_correct / max(gate_total, 1)
-    print(f"  Gate accuracy: {gate_acc:.4f} ({gate_correct}/{gate_total})")
+    avg_loss = total_loss / max(num_batches, 1)
+    print(f"  Loss:           {avg_loss:.4f}")
     print()
 
-    # Detection summary
-    print(f"  Detections:")
-    print(f"    Normal head:  {n_normal_det} total ({n_normal_det/max(n_images,1):.2f}/img)")
-    print(f"    Cube head:    {n_cube_det} total ({n_cube_det/max(n_images,1):.2f}/img)")
+    print(f"  Detections:     {n_det} total ({n_det/max(n_images,1):.2f}/img)")
     print()
 
     # Subset AP
@@ -875,41 +843,32 @@ def main():
         print(f"  {name:<20}  {ap50:<8.4f}  {ap75:<8.4f}  {n_gt:<8}")
         return ap50, ap75
 
-    ap50_normal_coco, _ = print_subset("Normal (COCO 0-79)", coco_ids, normal_summary, normal_metrics.num_gt)
-    ap50_normal_dota, _ = print_subset("Normal (DOTA 80-94)", dota_ids, normal_summary, normal_metrics.num_gt)
-    ap50_normal_all, _ = print_subset("Normal (All 0-94)", list(range(95)), normal_summary, normal_metrics.num_gt)
+    ap50_coco, _ = print_subset("COCO (0-79)", coco_ids, summary, metrics.num_gt)
+    ap50_dota, _ = print_subset("DOTA (80-94)", dota_ids, summary, metrics.num_gt)
+    ap50_normal_all, _ = print_subset("Normal (0-94)", list(range(95)), summary, metrics.num_gt)
     if args.cube_dir:
-        ap50_cube, _ = print_subset("Cubes (0-65)", cube_ids, cube_summary, cube_metrics.num_gt)
+        ap50_cube, _ = print_subset("Cubes (95-160)", cube_ids, summary, metrics.num_gt)
     else:
-        print(f"  {'Cubes (0-65)':<20}  {'N/A':<8}  {'N/A':<8}  {'N/A':<8}")
+        print(f"  {'Cubes (95-160)':<20}  {'N/A':<8}  {'N/A':<8}  {'N/A':<8}")
+    ap50_all, _ = print_subset("All (0-160)", list(range(161)), summary, metrics.num_gt)
     print()
 
     # Top classes
-    print("  Top-10 normal classes by AP50:")
-    sorted_normal = sorted(
+    print("  Top-10 classes by AP50:")
+    sorted_classes = sorted(
         [(c, v.get("AP50", 0.0), v.get("num_gt", 0))
-         for c, v in normal_summary.items() if c in coco_ids or c in dota_ids],
+         for c, v in summary.items()],
         key=lambda x: -x[1],
     )[:10]
-    for c, ap50, ngt in sorted_normal:
+    for c, ap50, ngt in sorted_classes:
         if c < 80:
             name = COCO_CLASSES[c] if c < len(COCO_CLASSES) else f"coco_{c}"
-        else:
+        elif c < 95:
             name = DOTA_CLASSES[c - DOTA_OFFSET] if c - DOTA_OFFSET < len(DOTA_CLASSES) else f"dota_{c}"
+        else:
+            name = CUBE_CLASS_NAMES[c - 95] if c - 95 < len(CUBE_CLASS_NAMES) else f"cube_{c}"
         print(f"    {c:3d} {name:<20} AP50={ap50:.4f}  GT={ngt}")
     print()
-
-    if args.cube_dir:
-        print("  Top-10 cube classes by AP50:")
-        sorted_cube = sorted(
-            [(c, v.get("AP50", 0.0), v.get("num_gt", 0))
-             for c, v in cube_summary.items()],
-            key=lambda x: -x[1],
-        )[:10]
-        for c, ap50, ngt in sorted_cube:
-            name = CUBE_CLASS_NAMES[c] if c < len(CUBE_CLASS_NAMES) else f"cube_{c}"
-            print(f"    {c:3d} {name:<6} AP50={ap50:.4f}  GT={ngt}")
-        print()
 
     print("=" * 70)
 

@@ -300,8 +300,17 @@ def random_perspective(img, labels9, imgsz, degrees=0, translate=0.1, scale=0.4,
         return 0.5 * abs((xs * np.roll(ys, 1) - ys * np.roll(xs, 1)).sum())
 
     old_a = np.array([_area(p) for p in old_c], dtype=np.float32)
-    new_a = np.array([_area(p) for p in new_c], dtype=np.float32)
-    keep = (new_a / (old_a + 1e-16) > 0.01)
+    pre_a = np.array([_area(p) for p in new_c], dtype=np.float32)
+
+    # Clip to image bounds
+    new_c[:, :, 0] = new_c[:, :, 0].clip(0, imgsz - 1)
+    new_c[:, :, 1] = new_c[:, :, 1].clip(0, imgsz - 1)
+
+    post_a = np.array([_area(p) for p in new_c], dtype=np.float32)
+
+    # Keep if at least 20% of polygon remains inside image
+    keep = (post_a / (pre_a + 1e-16) > 0.2)
+    keep &= (post_a / (old_a + 1e-16) > 0.02)
 
     xs = new_c[:, :, 0]
     ys = new_c[:, :, 1]
@@ -310,8 +319,6 @@ def random_perspective(img, labels9, imgsz, degrees=0, translate=0.1, scale=0.4,
     labels9 = labels9[keep].copy()
     new_c = new_c[keep]
     if len(labels9) > 0:
-        new_c[:, :, 0] = new_c[:, :, 0].clip(0, imgsz - 1)
-        new_c[:, :, 1] = new_c[:, :, 1].clip(0, imgsz - 1)
         new_c[:, :, 0] /= imgsz
         new_c[:, :, 1] /= imgsz
         labels9[:, 1:] = new_c.reshape(-1, 8)
