@@ -687,57 +687,60 @@ class MoEDataset(Dataset):
         return img, labels9
 
 
-def make_collate(mode):
-    if mode == "unified":
-        def _collate(batch):
-            imgs = torch.stack([b["img"] for b in batch], 0)
-            cls_list, bboxes_list, batch_idx = [], [], []
-            for i, b in enumerate(batch):
-                nc = b["cls"].shape[0]
-                if nc > 0:
-                    cls_list.append(b["cls"])
-                    bboxes_list.append(b["bboxes"])
-                    batch_idx.append(torch.full((nc,), i, dtype=torch.long))
-            return {
-                "img": imgs,
-                "cls": torch.cat(cls_list, 0) if cls_list else torch.zeros((0, 1)),
-                "bboxes": torch.cat(bboxes_list, 0) if bboxes_list else torch.zeros((0, 5)),
-                "batch_idx": torch.cat(batch_idx, 0) if batch_idx else torch.zeros((0,), dtype=torch.long),
-            }
-        return _collate
+def _unified_collate(batch):
+    imgs = torch.stack([b["img"] for b in batch], 0)
+    cls_list, bboxes_list, batch_idx = [], [], []
+    for i, b in enumerate(batch):
+        nc = b["cls"].shape[0]
+        if nc > 0:
+            cls_list.append(b["cls"])
+            bboxes_list.append(b["bboxes"])
+            batch_idx.append(torch.full((nc,), i, dtype=torch.long))
+    return {
+        "img": imgs,
+        "cls": torch.cat(cls_list, 0) if cls_list else torch.zeros((0, 1)),
+        "bboxes": torch.cat(bboxes_list, 0) if bboxes_list else torch.zeros((0, 5)),
+        "batch_idx": torch.cat(batch_idx, 0) if batch_idx else torch.zeros((0,), dtype=torch.long),
+    }
 
-    # moe mode
-    def _collate(batch):
-        imgs = torch.stack([b["img"] for b in batch], 0)
-        normal_cls_list, normal_bboxes_list, normal_batch_idx = [], [], []
-        cube_cls_list, cube_bboxes_list, cube_batch_idx = [], [], []
-        for i, b in enumerate(batch):
-            nc = b["normal_cls"].shape[0]
-            if nc > 0:
-                normal_cls_list.append(b["normal_cls"])
-                normal_bboxes_list.append(b["normal_bboxes"])
-                normal_batch_idx.append(torch.full((nc,), i, dtype=torch.long))
-            if b["has_cubes"].item() > 0.5:
-                cc = b["cube_cls"].shape[0]
-                if cc > 0:
-                    cube_cls_list.append(b["cube_cls"])
-                    cube_bboxes_list.append(b["cube_bboxes"])
-                    cube_batch_idx.append(torch.full((cc,), i, dtype=torch.long))
-        normal_batch = {
-            "img": imgs,
-            "cls": torch.cat(normal_cls_list, 0) if normal_cls_list else torch.zeros((0, 1)),
-            "bboxes": torch.cat(normal_bboxes_list, 0) if normal_bboxes_list else torch.zeros((0, 5)),
-            "batch_idx": torch.cat(normal_batch_idx, 0) if normal_batch_idx else torch.zeros((0,), dtype=torch.long),
-        }
-        cube_batch = {
-            "img": imgs,
-            "cls": torch.cat(cube_cls_list, 0) if cube_cls_list else torch.zeros((0, 1)),
-            "bboxes": torch.cat(cube_bboxes_list, 0) if cube_bboxes_list else torch.zeros((0, 5)),
-            "batch_idx": torch.cat(cube_batch_idx, 0) if cube_batch_idx else torch.zeros((0,), dtype=torch.long),
-        }
-        gate_targets = torch.stack([b["has_cubes"] for b in batch], 0)
-        return normal_batch, cube_batch, gate_targets
-    return _collate
+
+def _moe_collate(batch):
+    imgs = torch.stack([b["img"] for b in batch], 0)
+    normal_cls_list, normal_bboxes_list, normal_batch_idx = [], [], []
+    cube_cls_list, cube_bboxes_list, cube_batch_idx = [], [], []
+    for i, b in enumerate(batch):
+        nc = b["normal_cls"].shape[0]
+        if nc > 0:
+            normal_cls_list.append(b["normal_cls"])
+            normal_bboxes_list.append(b["normal_bboxes"])
+            normal_batch_idx.append(torch.full((nc,), i, dtype=torch.long))
+        if b["has_cubes"].item() > 0.5:
+            cc = b["cube_cls"].shape[0]
+            if cc > 0:
+                cube_cls_list.append(b["cube_cls"])
+                cube_bboxes_list.append(b["cube_bboxes"])
+                cube_batch_idx.append(torch.full((cc,), i, dtype=torch.long))
+    normal_batch = {
+        "img": imgs,
+        "cls": torch.cat(normal_cls_list, 0) if normal_cls_list else torch.zeros((0, 1)),
+        "bboxes": torch.cat(normal_bboxes_list, 0) if normal_bboxes_list else torch.zeros((0, 5)),
+        "batch_idx": torch.cat(normal_batch_idx, 0) if normal_batch_idx else torch.zeros((0,), dtype=torch.long),
+    }
+    cube_batch = {
+        "img": imgs,
+        "cls": torch.cat(cube_cls_list, 0) if cube_cls_list else torch.zeros((0, 1)),
+        "bboxes": torch.cat(cube_bboxes_list, 0) if cube_bboxes_list else torch.zeros((0, 5)),
+        "batch_idx": torch.cat(cube_batch_idx, 0) if cube_batch_idx else torch.zeros((0,), dtype=torch.long),
+    }
+    gate_targets = torch.stack([b["has_cubes"] for b in batch], 0)
+    return normal_batch, cube_batch, gate_targets
+
+
+COLLATE_FN_MAP = {"unified": _unified_collate, "moe": _moe_collate}
+
+
+def make_collate(mode):
+    return COLLATE_FN_MAP[mode]
 
 
 # ---------------------------------------------------------------------------
@@ -1151,6 +1154,12 @@ def main():
     parser.add_argument("--aug-end-epoch", type=int, default=150)
     args = parser.parse_args()
 
+    import torch.multiprocessing as mp
+    try:
+        mp.set_start_method('spawn', force=True)
+    except RuntimeError:
+        pass
+
     device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device} | arch={args.arch}")
 
@@ -1218,10 +1227,12 @@ def main():
     # Optimiser
     optimizer = setup_optimizer(model, lr0=args.lr)
 
-    # LR scheduler
+    # LR scheduler — warmup from 0 to lr0, then cosine decay
     def lr_lambda(epoch):
-        if epoch < args.warmup_epochs:
-            return (epoch + 1) / args.warmup_epochs
+        if epoch < args.warmup_epochs and args.warmup_epochs > 1:
+            return (1.0 / args.warmup_epochs) * (
+                1 - epoch / (args.warmup_epochs - 1)
+            ) + epoch / (args.warmup_epochs - 1)
         t = epoch - args.warmup_epochs
         T = max(args.epochs - args.warmup_epochs, 1)
         return 0.5 * (1 + math.cos(math.pi * t / T))
@@ -1240,22 +1251,32 @@ def main():
         best_gate_acc = ckpt.get("best_gate_acc", 0.0)
         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
         print(f"Resumed from epoch {start_epoch}")
+    args.warmup_epochs = max(args.warmup_epochs, 1)
 
     # Training loop
-    print(f"arch={args.arch} | {args.epochs} epochs, batch {args.batch}, lr {args.lr}, "
-          f"wd {args.wd_start}→{args.wd_end}, gamma {args.gamma_start}→{args.gamma_end}, "
-          f"label_smoothing={args.label_smoothing}")
+    print(f"{args.epochs} epochs | arch = {args.arch}, batch_size = {args.batch}, warmup = {args.warmup_epochs}, "
+          f"lr = {args.lr} (cos_decay), wd = {args.wd_start} →  {args.wd_end}, gamma {args.gamma_start} →  {args.gamma_end}, "
+          f"label_smoothing = {args.label_smoothing}")
     for epoch in range(start_epoch, args.epochs):
+        # ── Cosine factor for gamma (full-range, no warmup needed) ──
         frac = epoch / max(args.epochs - 1, 1)
-        # Cosine factor: starts at 1, is ~0.85 at 25%, ~0.5 at 50%, ~0.15 at 75%, 0 at 100%.
-        # This gives a gentle start, faster middle decay, and a plateau at the end.
-        cos_f = (1 + math.cos(math.pi * frac)) / 2
+        gamma_cos = (1 + math.cos(math.pi * frac)) / 2
 
+        # ── WarmUp factor for WD ──
+        warm_f = epoch/(args.warmup_epochs - 1)
+        
+        # ── Cosine factor for WD (post-warmup) ──
+        t = max(epoch - args.warmup_epochs, 0)
+        T = max(args.epochs - args.warmup_epochs, 1)
+        cos_f = 0.25 + 0.75*math.cos(math.pi * t / T)
+
+        # ── Warmup + cosine-annealed weight decay ──
+        current_wd = max(args.wd_start * min(cos_f,warm_f),(args.wd_end if args.epochs>1 else 0.))
+        for pg in optimizer.param_groups:
+            pg["weight_decay"] = current_wd
+        
         # ── Cosine-annealed focal gamma ──
-        # High gamma (3.0) early → focuses on hard/misclassified examples.
-        # Low gamma (1.0 → standard BCE) later → lets all examples contribute equally.
-        # Cosine shape avoids an abrupt transition.
-        current_gamma = args.gamma_end + (args.gamma_start - args.gamma_end) * cos_f
+        current_gamma = args.gamma_end + (args.gamma_start - args.gamma_end) * gamma_cos
         if args.arch == "unified":
             normal_criterion.one2many.bce.gamma = current_gamma
             normal_criterion.one2one.bce.gamma = current_gamma
@@ -1264,27 +1285,19 @@ def main():
                 crit.one2many.bce.gamma = current_gamma
                 crit.one2one.bce.gamma = current_gamma
 
-        # ── Cosine-annealed weight decay ──
-        # Higher WD early → regularises when augmented dataset is effectively small
-        # (augmentations are ramping up).  Lower WD later → lets the model fit details.
-        current_wd = args.wd_end + (args.wd_start - args.wd_end) * cos_f
-        for pg in optimizer.param_groups:
-            pg["weight_decay"] = current_wd
-
         train_ds.set_epoch(epoch)
         model.train()
         epoch_start = time.time()
         epoch_loss = 0.0
         num_batches = 0
 
-        # ── Training loop: three branches for three architectures ──
-        # Why three?  Each returns different shapes/keys from forward:
-        #   unified : single pred dict → one E2ELoss
-        #   moe     : {"normal", "cube", "gate_logit"} → three losses
-        # A single loop with if/else inside would be messier than three explicit blocks.
+        current_lr = optimizer.param_groups[0]["lr"]
+        print(f"Epoch {epoch+1:3d}/{args.epochs} | lr={current_lr:.6f} | wd={current_wd:.6f} | γ={current_gamma:.2f}")
 
+        # ── Training loop ──
         if args.arch == "unified":
-            for batch in train_loader:
+            pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
+            for batch in pbar:
                 imgs = batch["img"].to(device).float()
                 preds = model(imgs)
                 batch_gpu = {
@@ -1313,16 +1326,10 @@ def main():
                 optimizer.step()
                 epoch_loss += total_loss.item()
                 num_batches += 1
-
-                if num_batches % 500 == 0:
-                    elapsed = time.time() - epoch_start
-                    print(f"  [{epoch+1}] batch {num_batches}/{len(train_loader)} | "
-                          f"loss={epoch_loss/num_batches:.3f} | γ={current_gamma:.2f} | "
-                          f"{elapsed:.0f}s", flush=True)
+                pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
         else:  # moe
-            # MoE forward returns three outputs; each has its own loss.
-            # The gate sees a per-image binary target (0 = normal-only, 1 = has cubes).
-            for normal_batch, cube_batch, gate_targets in train_loader:
+            pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
+            for normal_batch, cube_batch, gate_targets in pbar:
                 imgs = normal_batch["img"].to(device).float()
                 gate_targets = gate_targets.to(device).view(-1, 1)
                 n_normal = normal_batch["cls"].shape[0]
@@ -1335,11 +1342,9 @@ def main():
                     "bboxes": normal_batch["bboxes"].to(device, dtype=torch.float32),
                     "batch_idx": normal_batch["batch_idx"].to(device),
                 }
-                # ── Normal head loss ──
                 normal_loss_val, _ = normal_criterion(preds["normal"], normal_batch_gpu)
                 normal_loss_sum = normal_loss_val.sum()
 
-                # ── Cube head loss (skip if batch has no cubes) ──
                 if n_cube > 0:
                     cube_batch_gpu = {
                         "img": imgs,
@@ -1352,15 +1357,9 @@ def main():
                 else:
                     cube_loss_sum = torch.tensor(0.0, device=device)
 
-                # ── Cross-head balancing ──
-                # Weight each head's loss by its instance proportion so neither head
-                # dominates purely because it has more objects.
                 w_normal, w_cube = compute_cross_head_weights(n_normal, n_cube)
                 cross_head_loss = w_normal * normal_loss_sum + w_cube * cube_loss_sum
 
-                # ── Gate loss ──
-                # BCE per image: 0 = only normal objects, 1 = has cubes.
-                # Positive/negative class weights compensate for imbalance.
                 gw = compute_gate_weights(gate_targets)
                 raw_gate_loss = gate_criterion(preds["gate_logit"], gate_targets)
                 gate_loss = (raw_gate_loss * gw).sum() / gw.sum()
@@ -1383,16 +1382,11 @@ def main():
                 optimizer.step()
                 epoch_loss += total_loss.item()
                 num_batches += 1
-
-                if num_batches % 500 == 0:
-                    elapsed = time.time() - epoch_start
-                    print(f"  [{epoch+1}] batch {num_batches}/{len(train_loader)} | "
-                          f"loss={epoch_loss/num_batches:.3f} | γ={current_gamma:.2f} | "
-                          f"{elapsed:.0f}s", flush=True)
+                pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
 
         scheduler.step()
 
-        avg_loss = epoch_loss / num_batches
+        avg_loss = epoch_loss / max(num_batches, 1)
         epoch_time = time.time() - epoch_start
 
         # Validation
@@ -1409,11 +1403,7 @@ def main():
         else:
             val_str = ""
 
-        wd = optimizer.param_groups[0]["weight_decay"]
-        print(f"Epoch {epoch+1:3d}/{args.epochs} | "
-              f"loss={avg_loss:.3f} | γ={current_gamma:.2f} | "
-              f"lr={optimizer.param_groups[0]['lr']:.6f} | wd={wd:.6f} | "
-              f"{epoch_time:.1f}s{val_str}")
+        print(f"  loss={avg_loss:.3f} | {epoch_time:.1f}s{val_str}")
 
         # Save checkpoints
         ckpt = {
