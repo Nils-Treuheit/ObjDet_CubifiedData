@@ -105,26 +105,26 @@ python train.py --arch standard --data data/coco.yaml \
 
 ```bash
 python train.py --arch unified --weights models/yolo26m.pt \
-  --batch 8 --epochs 200 --name unified_v1 \
+  --batch 12 --epochs 200 --name unified_optimized \
   --lr 0.01 --wd-start 0.0005 --wd-end 0.0 \
   --gamma-start 3.0 --gamma-end 1.0 \
-  --aug-start-epoch 10 --aug-end-epoch 150 \
-  --label-smoothing 0.05 --warmup-epochs 3 --grad-clip 1.0 \
+  --aug-start-epoch 5 --aug-end-epoch 160 \
+  --label-smoothing 0.1 --warmup-epochs 5 --grad-clip 1.0 \
   --cube-dir /mnt/HDD1/Project_Data/classes_full/classes --cube-p 0.5 \
-  --val-interval 5
+  --val-interval 5 --accumulate 2
 ```
 
 ### MoE (dual head + gate)
 
 ```bash
 python train.py --arch moe --weights models/yolo26m.pt \
-  --batch 8 --epochs 200 --name moe_v1 \
+  --batch 12 --epochs 200 --name moe_v1 \
   --lr 0.01 --wd-start 0.0005 --wd-end 0.0 \
   --gamma-start 3.0 --gamma-end 1.0 \
-  --aug-start-epoch 10 --aug-end-epoch 150 \
-  --label-smoothing 0.05 --warmup-epochs 3 --grad-clip 1.0 \
+  --aug-start-epoch 5 --aug-end-epoch 160 \
+  --label-smoothing 0.1 --warmup-epochs 5 --grad-clip 1.0 \
   --cube-dir /mnt/HDD1/Project_Data/classes_full/classes --cube-p 0.5 \
-  --val-interval 5
+  --val-interval 5 --accumulate 2
 ```
 
 ### Resume from checkpoint
@@ -146,12 +146,13 @@ python train.py --arch unified --resume runs/moe/unified_v1/weights/last.pt
 | `--aug-start-epoch` | 10 | Epoch to start ramping augmentations |
 | `--aug-end-epoch` | 150 | Epoch when augmentations reach full strength |
 | `--label-smoothing` | 0.05 | Target smoothing for TAL |
-| `--warmup-epochs` | 3 | Linear LR warmup epochs |
+| `--warmup-epochs` | 5 | Linear LR warmup epochs |
 | `--grad-clip` | 1.0 | Gradient clipping max norm |
 | `--cube-p` | 0.5 | Cube aug initial p (overridden by 0.33→0.75 epoch ramp) |
 | `--val-interval` | 5 | Validate every N epochs |
 | `--no-inst-balance` | False | Disable per-instance loss weighting |
 | `--rebuild-cache` | False | Force rebuild dataset cache |
+| `--accumulate` | 2 | Gradient accumulation steps (effective batch = batch × accumulate) |
 
 ## All Training Arguments (`--arch standard` only)
 
@@ -188,10 +189,11 @@ python train.py --arch unified --resume runs/moe/unified_v1/weights/last.pt
 | Parameter | Start | End | Shape | Applies to |
 |-----------|-------|-----|-------|------------|
 | Learning rate | `--lr` | 0 | Cosine (+linear warmup) | unified, moe |
-| Weight decay | `--wd-start` | `--wd-end` | Cosine via `cos_f` | unified, moe |
+| Weight decay | `--wd-start` (0.0005) | `--wd-end` (0.0) | Cosine via `cos_f` | unified, moe |
 | Focal gamma | 3.0 | 1.0 | Cosine via `cos_f` | unified, moe |
 | Cube aug probability | 0.33 | 0.75 | Linear via `_pf` ramp | unified, moe |
-| Augmentation strength | 0 at aug-start | 1.0 at aug-end | Linear via `_pf` ramp | unified, moe |
+| Aug strength (mosaic/mixup/HSV) | 0 at epoch 5 | 1.0 at epoch 160 | Linear via `_pf` ramp | unified, moe |
+| Gradient accumulation | 1 | `--accumulate` (2) | Constant | unified, moe |
 
 ## Checkpoints
 
@@ -245,7 +247,9 @@ python eval.py --arch moe \
 - **Gate**: inverse-frequency weighted BCE
 - **Cross-head balance**: each head weighted by instance count proportion
 
-Both: focal gamma decays 3→1 (cosine), label smoothing 0.05, gradient clip 1.0.
+Loss weights: box=7.5, cls=1.0, dfl=1.5, angle=10.0. Higher cls weight accounts for 161-class imbalance; higher angle weight improves cube face orientation accuracy.
+
+Both: focal gamma decays 3→1 (cosine), label smoothing 0.1, gradient clip 1.0.
 
 ## Augmentation Pipeline (unified/moe)
 

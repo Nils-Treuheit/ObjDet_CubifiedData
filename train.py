@@ -766,9 +766,9 @@ def build_model(base_weights, nc=161, device="cuda"):
     hyp = {
         **DEFAULT_CFG_DICT,
         "box": 7.5,
-        "cls": 0.5,
+        "cls": 1.0,
         "dfl": 1.5,
-        "angle": 7.5,
+        "angle": 10.0,
         **base_args,
     }
     base_model.args = IterableSimpleNamespace(**hyp)
@@ -798,7 +798,7 @@ def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda"):
     base = YOLO(base_weights)
     base_model = base.model
     base_args = dict(base_model.args) if base_model.args else {}
-    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 0.5, "dfl": 1.5, "angle": 7.5, **base_args}
+    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 1.0, "dfl": 1.5, "angle": 10.0, **base_args}
     base_model.args = IterableSimpleNamespace(**hyp)
 
     model = MoEYOLO(base_model, nc_normal, nc_cube, args=base_model.args)
@@ -810,15 +810,31 @@ def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda"):
 
 
 
-def compute_alphas_from_records(records, nc, key="obb_labels"):
+def compute_alphas_from_records(records, nc, key="obb_labels",
+                                 cube_start=95, cube_end=161,
+                                 cube_est_instances_per_image=2.0,
+                                 num_cube_classes=66):
+    """Compute per-class alpha weights with 1/sqrt(freq), median-normalised.
+    
+    Cube classes (95-160) are composited on-the-fly and don't appear in raw
+    records, so we estimate their frequency from the augmentation parameters
+    to avoid them getting maxed-out alpha weights.
+    """
     counts = torch.zeros(nc)
     for rec in records:
         labels = rec[key]
         if len(labels) > 0:
             classes = labels[:, 0].astype(int)
             for c in classes:
-                if 0 <= c < nc:
+                if 0 <= c < nc and c < cube_start:
                     counts[c] += 1.0
+
+    n_images = len(records)
+    est_cube_total = n_images * cube_est_instances_per_image
+    per_cube_est = est_cube_total / max(num_cube_classes, 1)
+    for c in range(cube_start, min(cube_end, nc)):
+        counts[c] = per_cube_est
+
     total = counts.sum()
     if total == 0:
         return None
@@ -830,6 +846,8 @@ def compute_alphas_from_records(records, nc, key="obb_labels"):
         return None
     print(f"Class alpha weights: min={alpha.min():.3f}, max={alpha.max():.3f}, "
           f"median={alpha.median():.3f}, zeros={int((counts==0).sum())}")
+    print(f"  Cube class alpha range: [{alpha[cube_start:cube_end].min():.3f}, "
+          f"{alpha[cube_start:cube_end].max():.3f}]")
     return alpha
 
 
@@ -893,9 +911,27 @@ def setup_losses(arch, model, device, alpha=None, label_smoothing=0.0, balance_p
 
 
 def setup_optimizer(moe_model, lr0=0.01, momentum=0.937, weight_decay=0.0005):
-    """MuSGD optimizer (YOLO style)."""
-    params = [p for p in moe_model.parameters() if p.requires_grad]
-    optimizer = torch.optim.SGD(params, lr=lr0, momentum=momentum, weight_decay=weight_decay)
+    """MuSGD optimizer (YOLO style) with proper weight decay grouping.
+    
+    Standard YOLO practice: apply weight decay only to conv weights,
+    not to bias or BatchNorm parameters. This prevents over-regularising
+    the normalisation layers and bias terms.
+    """
+    decay, no_decay = [], []
+    for name, p in moe_model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim == 1 or "bias" in name:
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    optimizer = torch.optim.SGD(
+        [
+            {"params": no_decay, "weight_decay": 0.0},
+            {"params": decay, "weight_decay": weight_decay},
+        ],
+        lr=lr0, momentum=momentum,
+    )
     return optimizer
 
 
@@ -1130,8 +1166,8 @@ def main():
     parser.add_argument("--dota-data", type=str, default="data/dota.yaml")
     parser.add_argument("--weights", type=str, default="models/yolo26m.pt")
     parser.add_argument("--cube-dir", type=str, default="/mnt/HDD1/Project_Data/classes_full/classes")
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=200)
+    parser.add_argument("--batch", type=int, default=12)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--lr", type=float, default=0.01)
     parser.add_argument("--wd-start", type=float, default=0.0005, help="Initial weight decay")
@@ -1144,14 +1180,16 @@ def main():
     parser.add_argument("--val-interval", type=int, default=5)
     parser.add_argument("--cube-p", type=float, default=0.5)
     parser.add_argument("--rebuild-cache", action="store_true")
-    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument("--label-smoothing", type=float, default=0.1)
     parser.add_argument("--gamma-start", type=float, default=3.0)
     parser.add_argument("--gamma-end", type=float, default=1.0)
-    parser.add_argument("--warmup-epochs", type=int, default=3)
+    parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--no-inst-balance", action="store_true")
-    parser.add_argument("--aug-start-epoch", type=int, default=10)
-    parser.add_argument("--aug-end-epoch", type=int, default=150)
+    parser.add_argument("--aug-start-epoch", type=int, default=5)
+    parser.add_argument("--aug-end-epoch", type=int, default=160)
+    parser.add_argument("--accumulate", type=int, default=2,
+                        help="Gradient accumulation steps (effective batch = batch * accumulate)")
     args = parser.parse_args()
 
     import torch.multiprocessing as mp
@@ -1272,8 +1310,11 @@ def main():
 
         # ── Warmup + cosine-annealed weight decay ──
         current_wd = max(args.wd_start * min(cos_f,warm_f),(args.wd_end if args.epochs>1 else 0.))
-        for pg in optimizer.param_groups:
-            pg["weight_decay"] = current_wd
+        if len(optimizer.param_groups) >= 2:
+            optimizer.param_groups[1]["weight_decay"] = current_wd
+        else:
+            for pg in optimizer.param_groups:
+                pg["weight_decay"] = current_wd
         
         # ── Cosine-annealed focal gamma ──
         current_gamma = args.gamma_end + (args.gamma_start - args.gamma_end) * gamma_cos
@@ -1297,34 +1338,39 @@ def main():
         # ── Training loop ──
         if args.arch == "unified":
             pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
-            for batch in pbar:
-                imgs = batch["img"].to(device).float()
-                preds = model(imgs)
+            optimizer.zero_grad()
+            for batch_idx_in_epoch, batch in enumerate(pbar):
+                imgs = batch["img"].to(device, non_blocking=True).float()
                 batch_gpu = {
                     "img": imgs,
-                    "cls": batch["cls"].to(device, dtype=torch.float32),
-                    "bboxes": batch["bboxes"].to(device, dtype=torch.float32),
-                    "batch_idx": batch["batch_idx"].to(device),
+                    "cls": batch["cls"].to(device, dtype=torch.float32, non_blocking=True),
+                    "bboxes": batch["bboxes"].to(device, dtype=torch.float32, non_blocking=True),
+                    "batch_idx": batch["batch_idx"].to(device, non_blocking=True),
                 }
-                loss_val, _ = normal_criterion(preds, batch_gpu)
-                total_loss = loss_val.sum()
+                with torch.amp.autocast("cuda"):
+                    preds = model(imgs)
+                    loss_val, _ = normal_criterion(preds, batch_gpu)
+                    total_loss = loss_val.sum() / max(args.accumulate, 1)
 
-                if torch.isnan(total_loss).any():
+                if not torch.isfinite(total_loss):
                     print(f"  [SKIP] NaN at batch {num_batches}", flush=True)
                     continue
 
-                optimizer.zero_grad()
                 total_loss.backward()
-                any_nan_grad = any(p.grad is not None and torch.isnan(p.grad).any()
-                                   for p in model.parameters())
-                if any_nan_grad:
-                    print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
-                    optimizer.zero_grad()
-                    continue
 
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
-                optimizer.step()
-                epoch_loss += total_loss.item()
+                if (batch_idx_in_epoch + 1) % args.accumulate == 0:
+                    any_nan_grad = any(p.grad is not None and not torch.isfinite(p.grad).all()
+                                       for p in model.parameters())
+                    if any_nan_grad:
+                        print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
+                        optimizer.zero_grad()
+                        continue
+
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                    optimizer.step()
+                    optimizer.zero_grad()
+
+                epoch_loss += total_loss.item() * max(args.accumulate, 1)
                 num_batches += 1
                 pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
         else:  # moe
