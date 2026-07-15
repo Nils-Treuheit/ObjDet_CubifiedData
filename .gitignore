@@ -5,4 +5,8 @@ models/*
 debug_info/*
 pipeline_vis/*
 *.npz
-*/__pycache__/*
+**/__pycache__/*
+*.sh
+*.txt
+*.pt
+**/.cache/*

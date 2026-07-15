@@ -44,6 +44,8 @@ import cv2
 import numpy as np
 import torch
 from tqdm import tqdm
+import warnings
+warnings.filterwarnings("ignore", message="Unable to import Axes3D")
 import torch.nn as nn
 import yaml
 from torch.utils.data import DataLoader, Dataset
@@ -286,7 +288,8 @@ class MoEDataset(Dataset):
     """
 
     def __init__(self, records, cube_aug, imgsz=640, augment=True,
-                 aug_start_epoch=10, aug_end_epoch=150, mode="unified"):
+                 aug_start_epoch=10, aug_end_epoch=150, mode="unified",
+                 cube_p_start=0.0, cube_p_end=0.75):
         self.records = records
         self.cube_aug = cube_aug
         self.imgsz = imgsz
@@ -296,6 +299,8 @@ class MoEDataset(Dataset):
         self.mode = mode
         self.epoch = 0
         self._pf = 0.0
+        self._cube_p_start = cube_p_start
+        self._cube_p_end = cube_p_end
 
     def set_epoch(self, epoch):
         """Update epoch — recomputes augmentation probabilities and cube_p ramp.
@@ -320,12 +325,10 @@ class MoEDataset(Dataset):
             self._pf = 1.0
         else:
             self._pf = (epoch - self.aug_start_epoch) / (self.aug_end_epoch - self.aug_start_epoch)
-        # Cube aug starts at 0.33 so some cubes appear even in early epochs
-        # (avoiding zero cube exposure), then ramps to 0.75 so the model sees
-        # cubes frequently but not every batch (maintaining normal-object context).
-        CUBE_P_MIN = 0.33
-        CUBE_P_MAX = 0.75
-        self.cube_aug.p = CUBE_P_MIN + self._pf * (CUBE_P_MAX - CUBE_P_MIN)
+        # Cube p ramps from _cube_p_start to _cube_p_end over the augmentation window.
+        # When start=0.0 the model sees no cubes early on (pure COCO/DOTA baseline);
+        # when start=0.33 some cubes appear even in early epochs.
+        self.cube_aug.p = self._cube_p_start + self._pf * (self._cube_p_end - self._cube_p_start)
 
     def __len__(self):
         return len(self.records)
@@ -747,7 +750,7 @@ def make_collate(mode):
 # 3. Training helpers
 # ---------------------------------------------------------------------------
 
-def build_model(base_weights, nc=161, device="cuda"):
+def build_model(base_weights, nc=161, device="cuda", angle_weight=5.0):
     """Build the unified SingleHeadOBB model from pretrained YOLO26 weights.
 
     Strategy: load COCO-pretrained detect weights, discard the original head,
@@ -768,7 +771,7 @@ def build_model(base_weights, nc=161, device="cuda"):
         "box": 7.5,
         "cls": 1.0,
         "dfl": 1.5,
-        "angle": 10.0,
+        "angle": angle_weight,
         **base_args,
     }
     base_model.args = IterableSimpleNamespace(**hyp)
@@ -780,7 +783,7 @@ def build_model(base_weights, nc=161, device="cuda"):
     return model
 
 
-def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda"):
+def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda", angle_weight=5.0):
     """Build the MoE dual-head model from pretrained YOLO26 weights.
 
     Same backbone-reuse strategy as build_model, but attaches TWO OBB26 heads
@@ -798,7 +801,7 @@ def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda"):
     base = YOLO(base_weights)
     base_model = base.model
     base_args = dict(base_model.args) if base_model.args else {}
-    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 1.0, "dfl": 1.5, "angle": 10.0, **base_args}
+    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 1.0, "dfl": 1.5, "angle": angle_weight, **base_args}
     base_model.args = IterableSimpleNamespace(**hyp)
 
     model = MoEYOLO(base_model, nc_normal, nc_cube, args=base_model.args)
@@ -910,28 +913,37 @@ def setup_losses(arch, model, device, alpha=None, label_smoothing=0.0, balance_p
         return normal_criterion, cube_criterion, gate_criterion
 
 
-def setup_optimizer(moe_model, lr0=0.01, momentum=0.937, weight_decay=0.0005):
-    """MuSGD optimizer (YOLO style) with proper weight decay grouping.
+def setup_optimizer(model, lr0=0.01, momentum=0.937, weight_decay=0.0005, backbone_lr_scale=0.1):
+    """MuSGD optimizer with differential LR for backbone vs head.
     
-    Standard YOLO practice: apply weight decay only to conv weights,
-    not to bias or BatchNorm parameters. This prevents over-regularising
-    the normalisation layers and bias terms.
+    Backbone (pretrained YOLO features) gets a lower LR to prevent
+    catastrophic drift when unfrozen.  Head (randomly initialised + 
+    partial COCO transfer) gets the full LR for faster convergence.
+    Weight decay is applied only to conv weights, not bias/BN.
     """
-    decay, no_decay = [], []
-    for name, p in moe_model.named_parameters():
+    head_decay, head_no_decay = [], []
+    backbone_decay, backbone_no_decay = [], []
+    for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        is_backbone = name.startswith("model.")
         if p.ndim == 1 or "bias" in name:
-            no_decay.append(p)
+            if is_backbone:
+                backbone_no_decay.append(p)
+            else:
+                head_no_decay.append(p)
         else:
-            decay.append(p)
-    optimizer = torch.optim.SGD(
-        [
-            {"params": no_decay, "weight_decay": 0.0},
-            {"params": decay, "weight_decay": weight_decay},
-        ],
-        lr=lr0, momentum=momentum,
-    )
+            if is_backbone:
+                backbone_decay.append(p)
+            else:
+                head_decay.append(p)
+    param_groups = [
+        {"params": head_no_decay, "weight_decay": 0.0},
+        {"params": head_decay, "weight_decay": weight_decay},
+        {"params": backbone_no_decay, "weight_decay": 0.0, "lr": lr0 * backbone_lr_scale},
+        {"params": backbone_decay, "weight_decay": weight_decay, "lr": lr0 * backbone_lr_scale},
+    ]
+    optimizer = torch.optim.SGD(param_groups, lr=lr0, momentum=momentum)
     return optimizer
 
 
@@ -1170,7 +1182,7 @@ def main():
     parser.add_argument("--batch", type=int, default=12)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--lr", type=float, default=0.01)
-    parser.add_argument("--wd-start", type=float, default=0.0005, help="Initial weight decay")
+    parser.add_argument("--wd-start", type=float, default=0.0002, help="Initial weight decay")
     parser.add_argument("--wd-end", type=float, default=0.0, help="Final weight decay (cos anneal)")
     parser.add_argument("--device", type=str, default="0")
     parser.add_argument("--workers", type=int, default=4)
@@ -1179,10 +1191,14 @@ def main():
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--val-interval", type=int, default=5)
     parser.add_argument("--cube-p", type=float, default=0.5)
+    parser.add_argument("--cube-p-start", type=float, default=0.33,
+                        help="Cube aug probability at epoch 0 (ramp start)")
+    parser.add_argument("--cube-p-end", type=float, default=0.75,
+                        help="Cube aug probability at final epoch (ramp end)")
     parser.add_argument("--rebuild-cache", action="store_true")
     parser.add_argument("--label-smoothing", type=float, default=0.1)
-    parser.add_argument("--gamma-start", type=float, default=3.0)
-    parser.add_argument("--gamma-end", type=float, default=1.0)
+    parser.add_argument("--gamma-start", type=float, default=1.5)
+    parser.add_argument("--gamma-end", type=float, default=0.5)
     parser.add_argument("--warmup-epochs", type=int, default=5)
     parser.add_argument("--grad-clip", type=float, default=1.0)
     parser.add_argument("--no-inst-balance", action="store_true")
@@ -1190,6 +1206,18 @@ def main():
     parser.add_argument("--aug-end-epoch", type=int, default=160)
     parser.add_argument("--accumulate", type=int, default=2,
                         help="Gradient accumulation steps (effective batch = batch * accumulate)")
+    parser.add_argument("--angle-weight", type=float, default=5.0,
+                        help="Angle loss weight (default 5.0, was 10.0)")
+    parser.add_argument("--freeze-backbone-epochs", type=int, default=10,
+                        help="Freeze backbone for first N epochs so head can catch up")
+    parser.add_argument("--backbone-lr-scale", type=float, default=0.1,
+                        help="Backbone LR = head LR × this scale (default 0.1)")
+    parser.add_argument("--max-vram", type=float, default=10.0,
+                        help="Max VRAM in GB (fraction of total GPU memory)")
+    parser.add_argument("--balance-sampling", action="store_true",
+                        help="Use weighted random sampler to balance class frequencies")
+    parser.add_argument("--subset", type=float, default=1.0,
+                        help="Fraction of training data to use for quick HPO (0.01-1.0)")
     args = parser.parse_args()
 
     import torch.multiprocessing as mp
@@ -1200,6 +1228,12 @@ def main():
 
     device = torch.device(f"cuda:{args.device}" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device} | arch={args.arch}")
+
+    if device.type == "cuda" and args.max_vram > 0:
+        total_mem = torch.cuda.get_device_properties(device).total_memory / 1e9
+        fraction = min(args.max_vram / total_mem, 1.0)
+        torch.cuda.set_per_process_memory_fraction(fraction)
+        print(f"VRAM limit: {args.max_vram:.1f}GB / {total_mem:.1f}GB ({fraction*100:.0f}%)")
 
     if args.arch == "standard":
         train_standard(args)
@@ -1219,10 +1253,13 @@ def main():
         print("[ERROR] No training images found!")
         sys.exit(1)
 
-    random.shuffle(records)
     val_split = int(0.05 * len(records))
-    train_records = records[val_split:]
     val_records = records[:val_split]
+    train_records = records[val_split:]
+    if args.subset < 1.0:
+        subset_n = max(int(len(train_records) * args.subset), 100)
+        train_records = train_records[:subset_n]
+        print(f"Subset mode: {args.subset*100:.0f}% → {subset_n} train images")
     print(f"Train: {len(train_records)}, Val: {len(val_records)}")
 
     cube_aug = OnTheFlyCubeAugmentation(
@@ -1234,12 +1271,37 @@ def main():
     collate_fn = make_collate(args.arch)
     train_ds = MoEDataset(train_records, cube_aug, imgsz=args.imgsz, augment=True,
                           aug_start_epoch=args.aug_start_epoch,
-                          aug_end_epoch=args.aug_end_epoch, mode=args.arch)
+                          aug_end_epoch=args.aug_end_epoch, mode=args.arch,
+                          cube_p_start=args.cube_p_start, cube_p_end=args.cube_p_end)
     val_ds = MoEDataset(val_records, cube_aug, imgsz=args.imgsz, augment=False, mode=args.arch)
 
+    sampler = None
+    if args.balance_sampling:
+        from torch.utils.data import WeightedRandomSampler
+        cls_counts = {}
+        for rec in train_records:
+            labels = rec["obb_labels"]
+            if len(labels) > 0:
+                for c in set(labels[:, 0].astype(int)):
+                    if 0 <= c < 95:
+                        cls_counts[c] = cls_counts.get(c, 0) + 1
+        max_count = max(cls_counts.values()) if cls_counts else 1
+        cls_weight = {c: max_count / v for c, v in cls_counts.items()}
+        img_weights = []
+        for rec in train_records:
+            labels = rec["obb_labels"]
+            if len(labels) > 0:
+                classes = set(labels[:, 0].astype(int))
+                w = max(cls_weight.get(c, 1.0) for c in classes if 0 <= c < 95)
+            else:
+                w = 0.001
+            img_weights.append(w)
+        sampler = WeightedRandomSampler(img_weights, len(train_records), replacement=True)
+        print(f"Balanced sampling: weights min={min(img_weights):.4f} max={max(img_weights):.4f}")
+
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch, shuffle=True,
-        num_workers=args.workers, collate_fn=collate_fn,
+        train_ds, batch_size=args.batch, shuffle=(sampler is None),
+        sampler=sampler, num_workers=args.workers, collate_fn=collate_fn,
         pin_memory=True, drop_last=True,
     )
     val_loader = DataLoader(
@@ -1250,9 +1312,9 @@ def main():
 
     # Model
     if args.arch == "unified":
-        model = build_model(args.weights, nc=161, device=device)
+        model = build_model(args.weights, nc=161, device=device, angle_weight=args.angle_weight)
     else:
-        model = build_moe_model(args.weights, nc_normal=95, nc_cube=66, device=device)
+        model = build_moe_model(args.weights, nc_normal=95, nc_cube=66, device=device, angle_weight=args.angle_weight)
 
     # Alphas + criterion
     alpha = compute_alphas_from_records(train_records, nc=161)
@@ -1263,45 +1325,75 @@ def main():
     )
 
     # Optimiser
-    optimizer = setup_optimizer(model, lr0=args.lr)
+    optimizer = setup_optimizer(model, lr0=args.lr, momentum=args.momentum,
+                                weight_decay=args.wd_start,
+                                backbone_lr_scale=args.backbone_lr_scale)
 
-    # LR scheduler — warmup from 0 to lr0, then cosine decay
-    def lr_lambda(epoch):
-        if epoch < args.warmup_epochs and args.warmup_epochs > 1:
-            return (1.0 / args.warmup_epochs) * (
-                1 - epoch / (args.warmup_epochs - 1)
-            ) + epoch / (args.warmup_epochs - 1)
-        t = epoch - args.warmup_epochs
-        T = max(args.epochs - args.warmup_epochs, 1)
-        return 0.5 * (1 + math.cos(math.pi * t / T))
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    # FP32 training — AMP (FP16) causes binary_cross_entropy_with_logits overflow:
+    # exp(50) exceeds FP16 max (65504) when logits saturate after backbone unfreeze,
+    # producing Inf/NaN loss.  FP32 has ample range (3.4e38) for the [-50, 50] clamp.
+
+    # LR: per-batch linear warmup (1e-5 → args.lr) over warmup_epochs,
+    # then per-epoch cosine decay.  WD warmup stays per-epoch (set below).
+    steps_per_epoch = len(train_loader)
+    warmup_steps = args.warmup_epochs * steps_per_epoch
+    global_step = 0
 
     # Resume
     start_epoch = 0
     best_val_loss = float("inf")
     best_gate_acc = 0.0
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=device)
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model_state_dict"])
-        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        if "optimizer_state_dict" in ckpt and len(ckpt["optimizer_state_dict"]["param_groups"]) == len(optimizer.param_groups):
+            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        else:
+            print("  Optimizer groups changed — using fresh optimizer state")
         start_epoch = ckpt["epoch"] + 1
         best_val_loss = ckpt.get("best_val_loss", float("inf"))
         best_gate_acc = ckpt.get("best_gate_acc", 0.0)
-        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        print(f"Resumed from epoch {start_epoch}")
+        global_step = ckpt.get("global_step", start_epoch * steps_per_epoch)
+        print(f"Resumed from epoch {start_epoch} (global_step={global_step})")
     args.warmup_epochs = max(args.warmup_epochs, 1)
+
+    # ── Backbone freeze for head warmup ──
+    backbone_frozen = False
+    if args.freeze_backbone_epochs > 0:
+        backbone_frozen = True
+        for name, p in model.model.named_parameters():
+            p.requires_grad_(False)
+        print(f"Backbone frozen (head-only) for {args.freeze_backbone_epochs} epochs")
 
     # Training loop
     print(f"{args.epochs} epochs | arch = {args.arch}, batch_size = {args.batch}, warmup = {args.warmup_epochs}, "
           f"lr = {args.lr} (cos_decay), wd = {args.wd_start} →  {args.wd_end}, gamma {args.gamma_start} →  {args.gamma_end}, "
           f"label_smoothing = {args.label_smoothing}")
     for epoch in range(start_epoch, args.epochs):
+        # ── Unfreeze backbone when freeze-backbone-epochs elapses ──
+        if backbone_frozen and epoch >= args.freeze_backbone_epochs:
+            backbone_frozen = False
+            for name, p in model.model.named_parameters():
+                p.requires_grad_(True)
+            # Reset momentum buffers — prevents weight drift when the
+            # backbone gradient distribution changes abruptly at unfreeze.
+            for group in optimizer.param_groups:
+                for p in group["params"]:
+                    if p in optimizer.state and "momentum_buffer" in optimizer.state[p]:
+                        optimizer.state[p]["momentum_buffer"].zero_()
+            # Reset BN running stats so the new backbone-output distribution
+            # is captured from scratch (old running stats reflect frozen-backbone
+            # features and would cause eval-mode mismatch).
+            for m in model.modules():
+                if isinstance(m, torch.nn.BatchNorm2d):
+                    m.reset_running_stats()
+            print(f"  [UNFREEZE] Backbone unfrozen at epoch {epoch+1} — BN reset, momentum reset")
         # ── Cosine factor for gamma (full-range, no warmup needed) ──
         frac = epoch / max(args.epochs - 1, 1)
         gamma_cos = (1 + math.cos(math.pi * frac)) / 2
 
         # ── WarmUp factor for WD ──
-        warm_f = epoch/(args.warmup_epochs - 1)
+        warm_f = epoch/max(args.warmup_epochs - 1, 1)
         
         # ── Cosine factor for WD (post-warmup) ──
         t = max(epoch - args.warmup_epochs, 0)
@@ -1310,10 +1402,8 @@ def main():
 
         # ── Warmup + cosine-annealed weight decay ──
         current_wd = max(args.wd_start * min(cos_f,warm_f),(args.wd_end if args.epochs>1 else 0.))
-        if len(optimizer.param_groups) >= 2:
-            optimizer.param_groups[1]["weight_decay"] = current_wd
-        else:
-            for pg in optimizer.param_groups:
+        for i, pg in enumerate(optimizer.param_groups):
+            if pg["weight_decay"] != 0.0:
                 pg["weight_decay"] = current_wd
         
         # ── Cosine-annealed focal gamma ──
@@ -1332,14 +1422,27 @@ def main():
         epoch_loss = 0.0
         num_batches = 0
 
-        current_lr = optimizer.param_groups[0]["lr"]
-        print(f"Epoch {epoch+1:3d}/{args.epochs} | lr={current_lr:.6f} | wd={current_wd:.6f} | γ={current_gamma:.2f}")
+        if global_step < warmup_steps:
+            display_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
+        else:
+            t = epoch - args.warmup_epochs
+            T = max(args.epochs - args.warmup_epochs, 1)
+            cos_val = 0.5 * (1 + math.cos(math.pi * t / T))
+            display_lr = args.lr * (0.01 + 0.99 * cos_val)
+        for i, pg in enumerate(optimizer.param_groups):
+            pg["lr"] = display_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
+        print(f"Epoch {epoch+1:3d}/{args.epochs} | head_lr={display_lr:.6f} | backbone_lr={display_lr*args.backbone_lr_scale:.6f} | wd={current_wd:.6f} | γ={current_gamma:.2f}")
 
         # ── Training loop ──
         if args.arch == "unified":
             pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
             optimizer.zero_grad()
             for batch_idx_in_epoch, batch in enumerate(pbar):
+                if global_step < warmup_steps:
+                    warmup_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
+                    for i, pg in enumerate(optimizer.param_groups):
+                        pg["lr"] = warmup_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
+                global_step += 1
                 imgs = batch["img"].to(device, non_blocking=True).float()
                 batch_gpu = {
                     "img": imgs,
@@ -1347,35 +1450,48 @@ def main():
                     "bboxes": batch["bboxes"].to(device, dtype=torch.float32, non_blocking=True),
                     "batch_idx": batch["batch_idx"].to(device, non_blocking=True),
                 }
-                with torch.amp.autocast("cuda"):
-                    preds = model(imgs)
-                    loss_val, _ = normal_criterion(preds, batch_gpu)
-                    total_loss = loss_val.sum() / max(args.accumulate, 1)
+                preds = model(imgs)
+                loss_val, _ = normal_criterion(preds, batch_gpu)
+                total_loss = loss_val.sum() / max(args.accumulate, 1)
 
                 if not torch.isfinite(total_loss):
-                    print(f"  [SKIP] NaN at batch {num_batches}", flush=True)
-                    continue
+                    nan_mask = ~torch.isfinite(loss_val)
+                    if nan_mask.any():
+                        print(f"  [NAN] loss components {nan_mask.nonzero(as_tuple=True)[0].tolist()} at batch {num_batches}", flush=True)
+                    loss_val = torch.nan_to_num(loss_val, nan=0.0, posinf=0.0, neginf=0.0)
+                    total_loss = loss_val.sum() / max(args.accumulate, 1)
 
                 total_loss.backward()
 
                 if (batch_idx_in_epoch + 1) % args.accumulate == 0:
-                    any_nan_grad = any(p.grad is not None and not torch.isfinite(p.grad).all()
-                                       for p in model.parameters())
-                    if any_nan_grad:
-                        print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
-                        optimizer.zero_grad()
-                        continue
-
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
                     optimizer.step()
+                    for p in model.parameters():
+                        if p.requires_grad:
+                            p.data.clamp_(-1000.0, 1000.0)
                     optimizer.zero_grad()
 
                 epoch_loss += total_loss.item() * max(args.accumulate, 1)
                 num_batches += 1
                 pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
+            # Flush any remaining accumulated gradients
+            if (num_batches % args.accumulate) != 0:
+                if num_batches > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                    optimizer.step()
+                    for p in model.parameters():
+                        if p.requires_grad:
+                            p.data.clamp_(-1000.0, 1000.0)
+                    optimizer.zero_grad()
         else:  # moe
             pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
+            optimizer.zero_grad()
             for normal_batch, cube_batch, gate_targets in pbar:
+                if global_step < warmup_steps:
+                    warmup_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
+                    for i, pg in enumerate(optimizer.param_groups):
+                        pg["lr"] = warmup_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
+                global_step += 1
                 imgs = normal_batch["img"].to(device).float()
                 gate_targets = gate_targets.to(device).view(-1, 1)
                 n_normal = normal_batch["cls"].shape[0]
@@ -1417,20 +1533,14 @@ def main():
 
                 optimizer.zero_grad()
                 total_loss.backward()
-                any_nan_grad = any(p.grad is not None and torch.isnan(p.grad).any()
-                                   for p in model.parameters())
-                if any_nan_grad:
-                    print(f"  [SKIP] NaN grad at batch {num_batches}", flush=True)
-                    optimizer.zero_grad()
-                    continue
-
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
                 optimizer.step()
+                for p in model.parameters():
+                    if p.requires_grad:
+                        p.data.clamp_(-1000.0, 1000.0)
                 epoch_loss += total_loss.item()
                 num_batches += 1
                 pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
-
-        scheduler.step()
 
         avg_loss = epoch_loss / max(num_batches, 1)
         epoch_time = time.time() - epoch_start
@@ -1457,7 +1567,8 @@ def main():
             "arch": args.arch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
+            "global_step": global_step,
+            "steps_per_epoch": steps_per_epoch,
             "best_val_loss": best_val_loss,
             "best_gate_acc": best_gate_acc,
         }
@@ -1482,7 +1593,8 @@ def main():
         "arch": args.arch,
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
-        "scheduler_state_dict": scheduler.state_dict(),
+        "global_step": global_step,
+        "steps_per_epoch": steps_per_epoch,
     }, out_dir / "weights" / "last.pt")
 
     print(f"Training complete. Results in {out_dir}")
