@@ -1,8 +1,0 @@
-python train.py --arch unified --weights models/yolo26m.pt \
-  --batch 8 --epochs 200 --name unified_v1 \
-  --lr 0.01 --wd-start 0.0005 --wd-end 0.0 \
-  --gamma-start 3.0 --gamma-end 1.0 \
-  --aug-start-epoch 10 --aug-end-epoch 150 \
-  --label-smoothing 0.05 --warmup-epochs 3 --grad-clip 1.0 \
-  --cube-dir /mnt/HDD1/Project_Data/classes_full/classes --cube-p 0.5 \
-  --val-interval 5

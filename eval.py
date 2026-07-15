@@ -496,8 +496,8 @@ def main():
     parser.add_argument("--data", type=str, default="data/coco.yaml")
     parser.add_argument("--dota-data", type=str, default="data/dota.yaml")
     parser.add_argument("--weights", type=str, default="models/yolo26m.pt")
-    parser.add_argument("--checkpoint", type=str, default="runs/moe/moe_100ep/weights/last.pt",
-                        help="MoE checkpoint to evaluate")
+    parser.add_argument("--checkpoint", type=str, default=None,
+                        help="Checkpoint to evaluate (if None, uses fresh weights)")
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument("--batch", type=int, default=8)
     parser.add_argument("--device", type=str, default="0")
@@ -527,7 +527,6 @@ def main():
     if args.arch == "standard":
         # Standard ultralytics validation
         print(f"[Setup] Running standard YOLO val with model={args.checkpoint} task={args.task}")
-        from ultralytics import YOLO
         model = YOLO(args.checkpoint)
         results = model.val(
             data=args.data,
@@ -590,16 +589,30 @@ def main():
     base = YOLO(args.weights)
     base_model = base.model
     base_model.args = IterableSimpleNamespace(**dict(base_model.args or {}))
+    # ensure hyp params for E2ELoss (yolo26m.pt has minimal args)
+    import ultralytics
+    _ul_cfg = yaml.safe_load((Path(ultralytics.__file__).parent / 'cfg' / 'default.yaml').read_text())
+    for _k, _v in _ul_cfg.items():
+        if not hasattr(base_model.args, _k):
+            setattr(base_model.args, _k, _v)
+    if not hasattr(base_model.args, 'angle'):
+        setattr(base_model.args, 'angle', 10.0)
     if args.arch == "unified":
         model = SingleHeadOBB(base_model, nc=161, args=base_model.args)
     else:
         model = MoEYOLO(base_model, nc_normal=95, nc_cube=66, args=base_model.args)
     model.to(device)
-    ckpt = torch.load(args.checkpoint, map_location=device)
-    model.load_state_dict(ckpt["model_state_dict"])
-    ckpt_epoch = ckpt.get("epoch", -1)
-    ckpt_arch = ckpt.get("arch", args.arch)
-    print(f"\r[Setup] Checkpoint loaded: epoch={ckpt_epoch} arch={ckpt_arch} ({time.time()-t_model:.1f}s)")
+    model.bias_init()
+    ckpt_epoch = -1
+    ckpt_arch = args.arch
+    if args.checkpoint:
+        ckpt = torch.load(args.checkpoint, map_location=device)
+        model.load_state_dict(ckpt["model_state_dict"])
+        ckpt_epoch = ckpt.get("epoch", -1)
+        ckpt_arch = ckpt.get("arch", args.arch)
+        print(f"\r[Setup] Checkpoint loaded: epoch={ckpt_epoch} arch={ckpt_arch} ({time.time()-t_model:.1f}s)")
+    else:
+        print(f"\r[Setup] Fresh model (no checkpoint loaded) ({time.time()-t_model:.1f}s)")
     model.eval()
 
     # Loss setup
@@ -631,25 +644,15 @@ def main():
             return [np.empty((0, 5))] * batch_n, [np.empty((0,))] * batch_n, [np.empty((0,), dtype=int)] * batch_n
 
         one2one = raw_preds["one2one"]
-        box_dist = one2one["boxes"]
         scores = one2one["scores"]
         angle = one2one["angle"]
-        feat_list = one2one["feats"]
+        B = angle.shape[0]
 
-        B = box_dist.shape[0]
-        na = box_dist.shape[-1]
-        reg_max = head.reg_max
-
-        box_dist = box_dist.permute(0, 2, 1).contiguous()
-        box_dist = box_dist.view(B, na, 4, reg_max).softmax(-1)
-        proj = torch.arange(reg_max, dtype=box_dist.dtype, device=box_dist.device)
-        pred_dist = box_dist.matmul(proj)
-
-        anchor_points, stride_tensor = make_anchors(feat_list, head.stride, 0.5)
-        pred_angle = angle.permute(0, 2, 1).contiguous()
-        decoded = dist2rbox(pred_dist, pred_angle, anchor_points)
-        decoded = decoded * stride_tensor
-        xywhr_px = torch.cat([decoded, pred_angle], dim=-1)
+        # Use head's own DFL + bbox decode (handles reg_max=1 direct regression correctly)
+        dbox_px = head._get_decode_boxes(one2one)  # (B, 4, na) — decoded xywh in pixels
+        pred_angle = angle.permute(0, 2, 1).contiguous()  # (B, na, 1)
+        # xywhr: [x_center, y_center, width, height, angle]
+        xywhr_px = torch.cat([dbox_px.permute(0, 2, 1).contiguous(), pred_angle], dim=-1)
 
         scores_sig = scores.sigmoid().permute(0, 2, 1).contiguous()
 
@@ -736,12 +739,15 @@ def main():
             feats = model.forward_features(imgs)
             if args.arch == "unified":
                 head_out = model.head(feats)
-                boxes, scores, classes = decode_head_(head_out, model.head, args.conf)
+                preds_dict = head_out[1] if isinstance(head_out, (tuple, list)) else head_out
+                boxes, scores, classes = decode_head_(preds_dict, model.head, args.conf)
             else:
                 norm_head_out = model.normal_head(feats)
                 cube_head_out = model.cube_head(feats)
-                boxes_n, scores_n, cls_n = decode_head_(norm_head_out, model.normal_head, args.conf, class_offset=0)
-                boxes_c, scores_c, cls_c = decode_head_(cube_head_out, model.cube_head, args.conf, class_offset=95)
+                preds_n = norm_head_out[1] if isinstance(norm_head_out, (tuple, list)) else norm_head_out
+                preds_c = cube_head_out[1] if isinstance(cube_head_out, (tuple, list)) else cube_head_out
+                boxes_n, scores_n, cls_n = decode_head_(preds_n, model.normal_head, args.conf, class_offset=0)
+                boxes_c, scores_c, cls_c = decode_head_(preds_c, model.cube_head, args.conf, class_offset=95)
                 boxes, scores, classes = merge_dets([boxes_n, boxes_c], [scores_n, scores_c], [cls_n, cls_c])
 
             # ---- Per-image metrics ----
