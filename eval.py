@@ -37,6 +37,7 @@ from torch.utils.data import DataLoader, Dataset
 from datasets.cube_augmenter import OnTheFlyCubeAugmentation
 from models.losses import BalancedFocalOBBLoss
 from models.moe_model import SingleHeadOBB, MoEYOLO, LossModel
+from models.fused_model import FusedYOLO
 from ultralytics import YOLO
 from ultralytics.utils import IterableSimpleNamespace
 from ultralytics.utils.loss import E2ELoss, make_anchors
@@ -512,8 +513,10 @@ def main():
                         help="Cube augmentation probability (default 1.0 for eval)")
     parser.add_argument("--rebuild-cache", action="store_true",
                         help="Force rebuild cached dataset")
-    parser.add_argument("--arch", type=str, default="unified", choices=["standard", "unified", "moe"],
-                        help="Model architecture: unified (single head) or moe (dual heads + gate)")
+    parser.add_argument("--arch", type=str, default="unified", choices=["standard", "unified", "moe", "fused"],
+                        help="Model architecture: unified (single head), moe (dual heads + gate), or fused (dual-backbone)")
+    parser.add_argument("--weights2", type=str, default=None,
+                        help="Second backbone weights for fused arch (DOTA OBB)")
 
     parser.add_argument("--task", type=str, default="obb", choices=["detect", "obb"],
                         help="Task type for --arch standard")
@@ -599,6 +602,10 @@ def main():
         setattr(base_model.args, 'angle', 10.0)
     if args.arch == "unified":
         model = SingleHeadOBB(base_model, nc=161, args=base_model.args)
+    elif args.arch == "fused":
+        coco_weights = args.weights  # e.g. yolo26s.pt
+        dota_weights = args.weights2 or "models/yolo26s-obb.pt"
+        model = FusedYOLO(coco_weights=coco_weights, dota_weights=dota_weights, nc=161, args=base_model.args)
     else:
         model = MoEYOLO(base_model, nc_normal=95, nc_cube=66, args=base_model.args)
     model.to(device)
@@ -618,7 +625,7 @@ def main():
     # Loss setup
     print("[Setup] Building loss function...", end="", flush=True)
     t_loss = time.time()
-    if args.arch == "unified":
+    if args.arch in ("unified", "fused"):
         loss_model = LossModel(model.head, model.stride, model.args)
         criterion = E2ELoss(loss_model, loss_fn=BalancedFocalOBBLoss)
     else:
@@ -708,7 +715,7 @@ def main():
                 "img": imgs,
                 "cls": gt_cls, "bboxes": gt_bboxes, "batch_idx": gt_batch_idx,
             }
-            if args.arch == "unified":
+            if args.arch in ("unified", "fused"):
                 loss_val, _ = criterion(train_preds, batch_gpu)
                 total_loss += loss_val.sum().item()
             else:
@@ -736,8 +743,11 @@ def main():
             model.eval()
 
             # ---- Decode ----
-            feats = model.forward_features(imgs)
-            if args.arch == "unified":
+            if args.arch == "fused":
+                feats = model.forward_features_fused(imgs)
+            else:
+                feats = model.forward_features(imgs)
+            if args.arch in ("unified", "fused"):
                 head_out = model.head(feats)
                 preds_dict = head_out[1] if isinstance(head_out, (tuple, list)) else head_out
                 boxes, scores, classes = decode_head_(preds_dict, model.head, args.conf)
@@ -812,7 +822,7 @@ def main():
     # Reporting
     print()
     print("=" * 70)
-    arch_label = "MoE" if args.arch == "moe" else "Single-Head"
+    arch_label = {"moe": "MoE", "unified": "Single-Head", "fused": "Fused"}.get(args.arch, args.arch)
     print(f"  {arch_label} OBB YOLO26 — Evaluation Results")
     print("=" * 70)
     print()

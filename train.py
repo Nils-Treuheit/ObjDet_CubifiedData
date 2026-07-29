@@ -2,7 +2,7 @@
 """
 Train YOLO26 OBB on COCO + DOTAv1 + cubes.
 
-Three architectures via --arch:
+Four architectures via --arch:
   standard  Delegates to ultralytics' native trainer (DetectionTrainer/OBBTrainer).
             Good for baselines and ablations. Uses a single dataset source.
   unified   Single OBB26 head predicting 161 classes (COCO 0-79, DOTA 80-94, cubes 95-160).
@@ -11,12 +11,16 @@ Three architectures via --arch:
   moe       Dual OBB26 heads (normal 95 cls, cube 66 cls) + a learned gate conv.
             Each head specialises; the gate routes objects per-image.
             More parameters, more flexible, but harder to train.
+  fused     Dual-backbone model: yolo26n (COCO AABB) + yolo26s-obb (DOTA OBB).
+            Features are concatenated per-scale, fused via 1x1 convs, then fed
+            to a single OBB26 head (161 cls).  Staged 5-phase schedule via
+            model.set_phase().  Most robust option when unified drifts.
 
-Why three separate training loops instead of a unified forward?
+Why separate training loops instead of forwarding dispatching on arch?
   Each arch returns different outputs from model() and consumes different targets:
-  - unified:  model(imgs) → single pred dict → one E2ELoss
-  - moe:      model(imgs) → {"normal": ..., "cube": ..., "gate_logit": ...}
-              → separate losses for each head + BCE gate loss
+  - unified/fused:  model(imgs) → single pred dict → one E2ELoss
+  - moe:            model(imgs) → {"normal": ..., "cube": ..., "gate_logit": ...}
+                    → separate losses for each head + BCE gate loss
   A unified fn would be full of conditionals; three explicit branches are clearer.
 
 Why MoEDataset instead of ultralytics' built-in dataset?
@@ -32,6 +36,7 @@ Why focal gamma + weight decay cosine annealing?
 """
 
 import argparse
+import copy
 import hashlib
 import math
 import pickle
@@ -385,7 +390,7 @@ class MoEDataset(Dataset):
         # Normalise image to float CHW tensor
         img_tensor = torch.from_numpy(img.transpose(2, 0, 1).astype(np.float32) / 255.0)
 
-        if self.mode == "unified":
+        if self.mode in ("unified", "fused"):
             bboxes = self._to_xywhr(labels9) if len(labels9) > 0 else np.empty((0, 5), dtype=np.float32)
             cls = labels9[:, 0:1].copy() if len(labels9) > 0 else np.empty((0, 1), dtype=np.float32)
             return {
@@ -739,7 +744,7 @@ def _moe_collate(batch):
     return normal_batch, cube_batch, gate_targets
 
 
-COLLATE_FN_MAP = {"unified": _unified_collate, "moe": _moe_collate}
+COLLATE_FN_MAP = {"unified": _unified_collate, "moe": _moe_collate, "fused": _unified_collate}
 
 
 def make_collate(mode):
@@ -811,6 +816,25 @@ def build_moe_model(base_weights, nc_normal=95, nc_cube=66, device="cuda", angle
           f"params={sum(p.numel() for p in model.parameters())}")
     return model
 
+
+def build_fused_model(coco_weights, dota_weights, nc=161, device="cuda", angle_weight=5.0):
+    """Build the dual-backbone FusedYOLO from yolo26n (COCO) + yolo26s-obb (DOTA).
+
+    Strategy: load both pretrained backbones, concatenate their per-scale
+    features, fuse with 1x1 convs, and attach a unified OBB26 head with
+    nc=161.  Head weights are initialised via mixed transfer:
+    COCO 80-cls slots (0-79) expanded from nano detect head,
+    DOTA 15-cls slots (80-94) copied from OBB head,
+    Cube 66-cls slots (95-160) bias-initialised.
+    """
+    from models.fused_model import FusedYOLO
+    from ultralytics.cfg import DEFAULT_CFG_DICT
+    from ultralytics.utils import IterableSimpleNamespace
+    hyp = {**DEFAULT_CFG_DICT, "box": 7.5, "cls": 1.0, "dfl": 1.5, "angle": angle_weight}
+    model = FusedYOLO(coco_weights, dota_weights, nc=nc, args=IterableSimpleNamespace(**hyp))
+    model.to(device)
+    print(f"FusedYOLO created: nc={nc}, params={sum(p.numel() for p in model.parameters())}")
+    return model
 
 
 def compute_alphas_from_records(records, nc, key="obb_labels",
@@ -898,7 +922,7 @@ def setup_losses(arch, model, device, alpha=None, label_smoothing=0.0, balance_p
                                         balance_per_instance=balance_per_instance, **kwargs)
         return _fn
 
-    if arch == "unified":
+    if arch in ("unified", "fused"):
         loss_model = LossModel(model.head, model.stride, model.args)
         criterion = E2ELoss(loss_model, loss_fn=_make_loss(alpha))
         return criterion, None, None
@@ -916,11 +940,20 @@ def setup_losses(arch, model, device, alpha=None, label_smoothing=0.0, balance_p
 def setup_optimizer(model, lr0=0.01, momentum=0.937, weight_decay=0.0005, backbone_lr_scale=0.1):
     """MuSGD optimizer with differential LR for backbone vs head.
     
-    Backbone (pretrained YOLO features) gets a lower LR to prevent
-    catastrophic drift when unfrozen.  Head (randomly initialised + 
-    partial COCO transfer) gets the full LR for faster convergence.
+    For fused model (detected via FusedYOLO param_groups_for_optimizer):
+      uses 8 param groups (head/fusion/dota/coco each split decay/no-decay).
+    For unified/MoE:    
+      Backbone (pretrained YOLO features) gets a lower LR to prevent
+      catastrophic drift when unfrozen.  Head (randomly initialised + 
+      partial COCO transfer) gets the full LR for faster convergence.
     Weight decay is applied only to conv weights, not bias/BN.
     """
+    if hasattr(model, "param_groups_for_optimizer"):
+        param_groups = model.param_groups_for_optimizer(lr0=lr0, momentum=momentum,
+                                                        weight_decay=weight_decay,
+                                                        backbone_lr_scale=backbone_lr_scale)
+        optimizer = torch.optim.SGD(param_groups, lr=lr0, momentum=momentum)
+        return optimizer
     head_decay, head_no_decay = [], []
     backbone_decay, backbone_no_decay = [], []
     for name, p in model.named_parameters():
@@ -957,7 +990,13 @@ def validate(arch, model, val_loader, normal_criterion, cube_criterion, gate_cri
     num_batches = 0
 
     with torch.no_grad():
-        if arch == "unified":
+        if arch in ("unified", "fused"):
+            total_det = 0
+            total_det_50 = 0
+            total_det_75 = 0
+            total_det_90 = 0
+            total_images = 0
+            total_maxconf = 0.0
             for batch in val_loader:
                 imgs = batch["img"].to(device).float()
                 batch_gpu = {
@@ -970,7 +1009,26 @@ def validate(arch, model, val_loader, normal_criterion, cube_criterion, gate_cri
                 loss_val, _ = normal_criterion(preds, batch_gpu)
                 total_loss += loss_val.sum().item()
                 num_batches += 1
-            return {"loss": total_loss / num_batches}
+
+                batch_n = imgs.shape[0]
+                total_images += batch_n
+                # preds[0] is (B, 300, 7): [x, y, w, h, angle, cls_id, score]
+                if isinstance(preds, (tuple, list)) and len(preds) > 0 and isinstance(preds[0], torch.Tensor):
+                    decoded = preds[0]  # (B, 300, 7)
+                    scores = decoded[:, :, 6].sigmoid()  # (B, 300) — apply sigmoid to logits
+                    max_scores, _ = scores.max(dim=-1)  # (B,)
+                    total_maxconf += max_scores.sum().item()
+                    total_det += (scores > 0.25).sum().item()
+                    total_det_50 += (scores > 0.50).sum().item()
+                    total_det_75 += (scores > 0.75).sum().item()
+                    total_det_90 += (scores > 0.90).sum().item()
+
+            det_per_img = total_det / max(total_images, 1)
+            det_per_img_50 = total_det_50 / max(total_images, 1)
+            det_per_img_75 = total_det_75 / max(total_images, 1)
+            det_per_img_90 = total_det_90 / max(total_images, 1)
+            mean_maxconf = total_maxconf / max(total_images, 1)
+            return {"loss": total_loss / num_batches, "det_per_img": det_per_img, "det_per_img_50": det_per_img_50, "det_per_img_75": det_per_img_75, "det_per_img_90": det_per_img_90, "mean_maxconf": mean_maxconf}
         else:  # moe
             total_normal_loss = 0.0
             total_cube_loss = 0.0
@@ -1153,8 +1211,8 @@ def train_standard(args):
 def main():
     parser = argparse.ArgumentParser(description="Train YOLO26 — standard, unified (161 cls), or MoE (dual head + gate)")
     parser.add_argument("--arch", type=str, default="unified",
-                        choices=["standard", "unified", "moe"],
-                        help="standard: ultralytics YOLO; unified: single head 161 cls; moe: dual head + gate")
+                        choices=["standard", "unified", "moe", "fused"],
+                        help="standard: ultralytics YOLO; unified: single head 161 cls; moe: dual head + gate; fused: dual-backbone yolo26n+yolo26s-obb")
     # Standard-only args
     parser.add_argument("--model", type=str, default="yolo26m",
                         help="Model size for --arch standard (e.g. yolo26m, yolo26m-obb)")
@@ -1177,6 +1235,8 @@ def main():
     # Unified/MoE-only args
     parser.add_argument("--dota-data", type=str, default="data/dota.yaml")
     parser.add_argument("--weights", type=str, default="models/yolo26m.pt")
+    parser.add_argument("--weights2", type=str, default="models/yolo26s-obb.pt",
+                        help="DOTA backbone weights for --arch fused (yolo26s pretrained on DOTA OBB)")
     parser.add_argument("--cube-dir", type=str, default="/mnt/HDD1/Project_Data/classes_full/classes")
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--batch", type=int, default=12)
@@ -1218,6 +1278,11 @@ def main():
                         help="Use weighted random sampler to balance class frequencies")
     parser.add_argument("--subset", type=float, default=1.0,
                         help="Fraction of training data to use for quick HPO (0.01-1.0)")
+    parser.add_argument("--early-stop", action="store_true",
+                        help="Stop when train+val loss increase for 3 consecutive validation epochs")
+    parser.add_argument("--schedule", type=str, default="standard",
+                        choices=["standard", "freeze5_head5"],
+                        help="Training schedule: standard (freeze N epochs then all) or freeze5_head5 (5 frozen, 5 head-only, then all)")
     args = parser.parse_args()
 
     import torch.multiprocessing as mp
@@ -1313,6 +1378,8 @@ def main():
     # Model
     if args.arch == "unified":
         model = build_model(args.weights, nc=161, device=device, angle_weight=args.angle_weight)
+    elif args.arch == "fused":
+        model = build_fused_model(args.weights, args.weights2, nc=161, device=device, angle_weight=args.angle_weight)
     else:
         model = build_moe_model(args.weights, nc_normal=95, nc_cube=66, device=device, angle_weight=args.angle_weight)
 
@@ -1325,9 +1392,10 @@ def main():
     )
 
     # Optimiser
+    backbone_lr_scale_actual = args.backbone_lr_scale
     optimizer = setup_optimizer(model, lr0=args.lr, momentum=args.momentum,
                                 weight_decay=args.wd_start,
-                                backbone_lr_scale=args.backbone_lr_scale)
+                                backbone_lr_scale=backbone_lr_scale_actual)
 
     # FP32 training — AMP (FP16) causes binary_cross_entropy_with_logits overflow:
     # exp(50) exceeds FP16 max (65504) when logits saturate after backbone unfreeze,
@@ -1355,39 +1423,93 @@ def main():
         best_gate_acc = ckpt.get("best_gate_acc", 0.0)
         global_step = ckpt.get("global_step", start_epoch * steps_per_epoch)
         print(f"Resumed from epoch {start_epoch} (global_step={global_step})")
+        # Sync E2ELoss update counter with current epoch so o2m/o2o ratio continues correctly
+        if args.arch in ("unified", "fused") and normal_criterion is not None:
+            normal_criterion.updates = start_epoch
+            normal_criterion.o2m = normal_criterion.decay(start_epoch)
+            normal_criterion.o2o = max(normal_criterion.total - normal_criterion.o2m, 0)
+            print(f"  E2ELoss synced: o2m={normal_criterion.o2m:.3f} o2o={normal_criterion.o2o:.3f}")
     args.warmup_epochs = max(args.warmup_epochs, 1)
 
-    # ── Backbone freeze for head warmup ──
-    backbone_frozen = False
-    if args.freeze_backbone_epochs > 0:
-        backbone_frozen = True
-        for name, p in model.model.named_parameters():
-            p.requires_grad_(False)
-        print(f"Backbone frozen (head-only) for {args.freeze_backbone_epochs} epochs")
+    # ── Training schedule ──
+    def apply_train_schedule(epoch):
+        nonlocal backbone_lr_scale_actual
+        if args.arch == "fused":
+            phase = model.set_phase(epoch)
+            if "fusion_only" in phase or "fusion_head" in phase:
+                backbone_lr_scale_actual = 0.0
+            else:
+                backbone_lr_scale_actual = args.backbone_lr_scale
+            if epoch in (10, 15):
+                for group in optimizer.param_groups:
+                    for p in group["params"]:
+                        if p in optimizer.state and "momentum_buffer" in optimizer.state[p]:
+                            optimizer.state[p]["momentum_buffer"].zero_()
+                for m in model.modules():
+                    if isinstance(m, torch.nn.BatchNorm2d):
+                        m.reset_running_stats()
+            return phase
+        if args.schedule == "freeze5_head5":
+            if epoch < 5:
+                for p in model.model.parameters():
+                    p.requires_grad_(False)
+                backbone_lr_scale_actual = args.backbone_lr_scale
+                return "backbone_frozen"
+            elif epoch < 10:
+                for p in model.parameters():
+                    p.requires_grad_(False)
+                for p in model.head.parameters():
+                    p.requires_grad_(True)
+                backbone_lr_scale_actual = 0.0
+                return "head_only"
+            else:
+                for p in model.parameters():
+                    p.requires_grad_(True)
+                backbone_lr_scale_actual = args.backbone_lr_scale
+                for group in optimizer.param_groups:
+                    for p in group["params"]:
+                        if p in optimizer.state and "momentum_buffer" in optimizer.state[p]:
+                            optimizer.state[p]["momentum_buffer"].zero_()
+                for m in model.modules():
+                    if isinstance(m, torch.nn.BatchNorm2d):
+                        m.reset_running_stats()
+                return "all"
+        else:
+            if epoch == 0 and args.freeze_backbone_epochs > 0:
+                for p in model.model.parameters():
+                    p.requires_grad_(False)
+                backbone_lr_scale_actual = args.backbone_lr_scale
+                print(f"Backbone frozen (head-only) for {args.freeze_backbone_epochs} epochs")
+                return "backbone_frozen"
+            if epoch == args.freeze_backbone_epochs and args.freeze_backbone_epochs > 0:
+                for p in model.model.parameters():
+                    p.requires_grad_(True)
+                backbone_lr_scale_actual = args.backbone_lr_scale
+                for group in optimizer.param_groups:
+                    for p in group["params"]:
+                        if p in optimizer.state and "momentum_buffer" in optimizer.state[p]:
+                            optimizer.state[p]["momentum_buffer"].zero_()
+                for m in model.modules():
+                    if isinstance(m, torch.nn.BatchNorm2d):
+                        m.reset_running_stats()
+                print(f"  [UNFREEZE] Backbone unfrozen at epoch {epoch+1}")
+                return "all"
+            return None
 
     # Training loop
     print(f"{args.epochs} epochs | arch = {args.arch}, batch_size = {args.batch}, warmup = {args.warmup_epochs}, "
           f"lr = {args.lr} (cos_decay), wd = {args.wd_start} →  {args.wd_end}, gamma {args.gamma_start} →  {args.gamma_end}, "
-          f"label_smoothing = {args.label_smoothing}")
+          f"label_smoothing = {args.label_smoothing}, schedule = {args.schedule}")
+    
+    train_loss_history = []
+    val_loss_history = []
+    early_stop_triggered = False
+    loss_crashed = False
+
     for epoch in range(start_epoch, args.epochs):
-        # ── Unfreeze backbone when freeze-backbone-epochs elapses ──
-        if backbone_frozen and epoch >= args.freeze_backbone_epochs:
-            backbone_frozen = False
-            for name, p in model.model.named_parameters():
-                p.requires_grad_(True)
-            # Reset momentum buffers — prevents weight drift when the
-            # backbone gradient distribution changes abruptly at unfreeze.
-            for group in optimizer.param_groups:
-                for p in group["params"]:
-                    if p in optimizer.state and "momentum_buffer" in optimizer.state[p]:
-                        optimizer.state[p]["momentum_buffer"].zero_()
-            # Reset BN running stats so the new backbone-output distribution
-            # is captured from scratch (old running stats reflect frozen-backbone
-            # features and would cause eval-mode mismatch).
-            for m in model.modules():
-                if isinstance(m, torch.nn.BatchNorm2d):
-                    m.reset_running_stats()
-            print(f"  [UNFREEZE] Backbone unfrozen at epoch {epoch+1} — BN reset, momentum reset")
+        phase = apply_train_schedule(epoch)
+        if phase:
+            print(f"  [SCHEDULE] epoch {epoch+1}: {phase}")
         # ── Cosine factor for gamma (full-range, no warmup needed) ──
         frac = epoch / max(args.epochs - 1, 1)
         gamma_cos = (1 + math.cos(math.pi * frac)) / 2
@@ -1408,7 +1530,7 @@ def main():
         
         # ── Cosine-annealed focal gamma ──
         current_gamma = args.gamma_end + (args.gamma_start - args.gamma_end) * gamma_cos
-        if args.arch == "unified":
+        if args.arch in ("unified", "fused"):
             normal_criterion.one2many.bce.gamma = current_gamma
             normal_criterion.one2one.bce.gamma = current_gamma
         else:
@@ -1420,7 +1542,14 @@ def main():
         model.train()
         epoch_start = time.time()
         epoch_loss = 0.0
+        epoch_comp = torch.zeros(4, device=device)
         num_batches = 0
+        nan_batches = 0
+        zero_loss_batches = 0
+
+        # Save safe pre-epoch checkpoint for rollback if NaN weights detected
+        safe_state = {k: v.clone() for k, v in model.state_dict().items()}
+        safe_opt_state = copy.deepcopy(optimizer.state_dict())
 
         if global_step < warmup_steps:
             display_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
@@ -1429,19 +1558,27 @@ def main():
             T = max(args.epochs - args.warmup_epochs, 1)
             cos_val = 0.5 * (1 + math.cos(math.pi * t / T))
             display_lr = args.lr * (0.01 + 0.99 * cos_val)
+        if len(optimizer.param_groups) == 8:
+            lr_scales = [1.0, 1.0, 1.0, 1.0, backbone_lr_scale_actual, backbone_lr_scale_actual, backbone_lr_scale_actual, backbone_lr_scale_actual]
+        else:
+            lr_scales = [1.0, 1.0, backbone_lr_scale_actual, backbone_lr_scale_actual]
         for i, pg in enumerate(optimizer.param_groups):
-            pg["lr"] = display_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
-        print(f"Epoch {epoch+1:3d}/{args.epochs} | head_lr={display_lr:.6f} | backbone_lr={display_lr*args.backbone_lr_scale:.6f} | wd={current_wd:.6f} | γ={current_gamma:.2f}")
+            pg["lr"] = display_lr * lr_scales[i]
+        # Gradient clip schedule: tight early (0.5×) → loose late (2.0×)
+        epoch_progress = epoch / max(args.epochs - 1, 1)
+        current_grad_clip = args.grad_clip * (0.5 + 1.5 * epoch_progress)
+        print(f"Epoch {epoch+1:3d}/{args.epochs} | head_lr={display_lr:.6f} | backbone_lr={display_lr*backbone_lr_scale_actual:.6f} | wd={current_wd:.6f} | γ={current_gamma:.2f} | grad_clip={current_grad_clip:.3f}")
 
         # ── Training loop ──
-        if args.arch == "unified":
+        running_loss_avg = 1.0  # EMA of finite loss for NaN penalty replacement
+        if args.arch in ("unified", "fused"):
             pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
             optimizer.zero_grad()
             for batch_idx_in_epoch, batch in enumerate(pbar):
                 if global_step < warmup_steps:
                     warmup_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
                     for i, pg in enumerate(optimizer.param_groups):
-                        pg["lr"] = warmup_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
+                        pg["lr"] = warmup_lr * lr_scales[i]
                 global_step += 1
                 imgs = batch["img"].to(device, non_blocking=True).float()
                 batch_gpu = {
@@ -1451,37 +1588,104 @@ def main():
                     "batch_idx": batch["batch_idx"].to(device, non_blocking=True),
                 }
                 preds = model(imgs)
+                # Detect NaN in model predictions — skip batch if corrupted
+                _pred_has_nan = any(torch.isnan(v).any() for v in preds if isinstance(v, torch.Tensor))
+                if _pred_has_nan:
+                    nan_batches += 1
+                    print(f"  [NAN] NaN in model output at batch {num_batches} (total_nan_batches={nan_batches})", flush=True)
+                    if nan_batches >= 5:
+                        print(f"  [CRASH] {nan_batches} NaN batches — model diverged.", flush=True)
+                        loss_crashed = True
+                        break
+                    continue  # skip backward for NaN batches
                 loss_val, _ = normal_criterion(preds, batch_gpu)
                 total_loss = loss_val.sum() / max(args.accumulate, 1)
 
-                if not torch.isfinite(total_loss):
-                    nan_mask = ~torch.isfinite(loss_val)
-                    if nan_mask.any():
-                        print(f"  [NAN] loss components {nan_mask.nonzero(as_tuple=True)[0].tolist()} at batch {num_batches}", flush=True)
-                    loss_val = torch.nan_to_num(loss_val, nan=0.0, posinf=0.0, neginf=0.0)
-                    total_loss = loss_val.sum() / max(args.accumulate, 1)
+                batch_loss_avg = loss_val.mean().item()
+                running_loss_avg = 0.99 * running_loss_avg + 0.01 * batch_loss_avg
+
+                if epoch_loss > 0 and num_batches > 200 and epoch_loss / num_batches < 1e-4:
+                    zero_loss_batches += 1
+                else:
+                    zero_loss_batches = 0
+                if zero_loss_batches >= 200:
+                    print(f"  [CRASH] Running avg loss={epoch_loss/num_batches:.6f} < 1e-4 for 200+ batches. Saving crash checkpoint.", flush=True)
+                    torch.save({
+                        "epoch": epoch, "arch": args.arch,
+                        "model_state_dict": model.state_dict(),
+                        "train_loss_history": train_loss_history,
+                        "val_loss_history": val_loss_history,
+                        "crash_reason": "loss_zero_saturation",
+                    }, out_dir / "weights" / "crash.pt")
+                    loss_crashed = True
+                    break
 
                 total_loss.backward()
 
                 if (batch_idx_in_epoch + 1) % args.accumulate == 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=current_grad_clip)
                     optimizer.step()
                     for p in model.parameters():
                         if p.requires_grad:
                             p.data.clamp_(-1000.0, 1000.0)
+                    # Clamp BN running stats to prevent NaN propagation
+                    for m in model.modules():
+                        if isinstance(m, (torch.nn.BatchNorm2d, torch.nn.SyncBatchNorm)):
+                            if torch.isnan(m.running_mean).any() or torch.isnan(m.running_var).any():
+                                m.running_mean = torch.nan_to_num(m.running_mean, nan=0.0)
+                                m.running_var = torch.nan_to_num(m.running_var, nan=1.0)
+                            m.running_mean.clamp_(-1e6, 1e6)
+                            m.running_var.clamp_(1e-6, 1e6)
+                    # Detect NaN weights — rollback if corrupted
+                    has_nan = any(torch.isnan(p).any() for p in model.parameters() if p.requires_grad)
+                    if has_nan:
+                        print(f"\n  [NAN_WEIGHTS] NaN detected in model weights at batch {num_batches} epoch {epoch+1}! Rolling back to pre-epoch checkpoint.", flush=True)
+                        model.load_state_dict(safe_state)
+                        optimizer.load_state_dict(safe_opt_state)
+                        # Reduce backbone LR by 4x and retry
+                        for i, pg in enumerate(optimizer.param_groups):
+                            if lr_scales[i] < 1.0:
+                                pg["lr"] *= 0.25
+                        print(f"  [ROLLBACK] Restored clean weights, reduced backbone LR. Continuing...", flush=True)
+                        nan_batches += 1
+                        if nan_batches >= 3:
+                            print(f"  [CRASH] NaN weight corruption repeated {nan_batches} times. Stopping epoch.", flush=True)
+                            loss_crashed = True
+                            break
                     optimizer.zero_grad()
 
                 epoch_loss += total_loss.item() * max(args.accumulate, 1)
+                epoch_comp += loss_val.detach()
                 num_batches += 1
                 pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
+
+                if num_batches % 2000 == 0:
+                    _ckpt_mid = {
+                        "epoch": epoch, "arch": args.arch,
+                        "model_state_dict": model.state_dict(),
+                        "optimizer_state_dict": optimizer.state_dict(),
+                        "global_step": global_step,
+                        "steps_per_epoch": steps_per_epoch,
+                        "best_val_loss": best_val_loss,
+                        "best_gate_acc": best_gate_acc,
+                        "train_loss_history": train_loss_history,
+                        "val_loss_history": val_loss_history,
+                    }
+                    torch.save(_ckpt_mid, out_dir / "weights" / "last.pt")
+
             # Flush any remaining accumulated gradients
             if (num_batches % args.accumulate) != 0:
                 if num_batches > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=current_grad_clip)
                     optimizer.step()
                     for p in model.parameters():
                         if p.requires_grad:
                             p.data.clamp_(-1000.0, 1000.0)
+                    has_nan = any(torch.isnan(p).any() for p in model.parameters() if p.requires_grad)
+                    if has_nan:
+                        print(f"\n  [NAN_WEIGHTS] NaN in flush step epoch {epoch+1}. Rolling back.", flush=True)
+                        model.load_state_dict(safe_state)
+                        optimizer.load_state_dict(safe_opt_state)
                     optimizer.zero_grad()
         else:  # moe
             pbar = tqdm(train_loader, desc=f"  [{epoch+1}]", leave=False)
@@ -1490,7 +1694,7 @@ def main():
                 if global_step < warmup_steps:
                     warmup_lr = 1e-5 + (args.lr - 1e-5) * global_step / max(warmup_steps, 1)
                     for i, pg in enumerate(optimizer.param_groups):
-                        pg["lr"] = warmup_lr * (args.backbone_lr_scale if i >= 2 else 1.0)
+                        pg["lr"] = warmup_lr * lr_scales[i]
                 global_step += 1
                 imgs = normal_batch["img"].to(device).float()
                 gate_targets = gate_targets.to(device).view(-1, 1)
@@ -1533,7 +1737,7 @@ def main():
 
                 optimizer.zero_grad()
                 total_loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=current_grad_clip)
                 optimizer.step()
                 for p in model.parameters():
                     if p.requires_grad:
@@ -1542,7 +1746,16 @@ def main():
                 num_batches += 1
                 pbar.set_postfix(loss=f"{epoch_loss / max(num_batches, 1):.3f}")
 
+        if loss_crashed:
+            print(f"  [CRASH] Training stopped due to collapsed loss.")
+            break
+
+        # Transition one2many → one2one weighting (E2ELoss decay schedule)
+        if args.arch in ("unified", "fused"):
+            normal_criterion.update()
+
         avg_loss = epoch_loss / max(num_batches, 1)
+        avg_comp = epoch_comp / max(num_batches, 1)
         epoch_time = time.time() - epoch_start
 
         # Validation
@@ -1550,8 +1763,12 @@ def main():
         if (epoch + 1) % args.val_interval == 0 or epoch == start_epoch:
             val_metrics = validate(args.arch, model, val_loader,
                                    normal_criterion, cube_criterion, gate_criterion, device)
-            if args.arch == "unified":
-                val_str = f" | val_loss={val_metrics['loss']:.3f}"
+            if args.arch in ("unified", "fused"):
+                val_str = (f" | val_loss={val_metrics['loss']:.3f} "
+                           f"det/img@90={val_metrics['det_per_img_90']:.2f} "
+                           f"@75={val_metrics['det_per_img_75']:.2f} "
+                           f"@50={val_metrics['det_per_img_50']:.1f} "
+                           f"maxconf={val_metrics['mean_maxconf']:.4f}")
             else:
                 val_str = (f" | val_norm={val_metrics['normal_loss']:.3f} "
                            f"val_cube={val_metrics['cube_loss']:.4f} "
@@ -1559,7 +1776,22 @@ def main():
         else:
             val_str = ""
 
-        print(f"  loss={avg_loss:.3f} | {epoch_time:.1f}s{val_str}")
+        o2m_str = f" o2m={normal_criterion.o2m:.3f}" if args.arch in ("unified", "fused") else ""
+        comp_str = f" box={avg_comp[0]:.3f} cls={avg_comp[1]:.3f} dfl={avg_comp[2]:.3f} ang={avg_comp[3]:.3f}"
+        print(f"  loss={avg_loss:.3f}{comp_str}{o2m_str} | {epoch_time:.1f}s{val_str}")
+
+        # ── Early stopping: check last 3 validation points ──
+        train_loss_history.append(avg_loss)
+        if val_metrics is not None:
+            val_loss_history.append(val_metrics.get("loss", val_metrics.get("normal_loss", avg_loss)))
+            if args.early_stop and len(val_loss_history) >= 3:
+                last3_train = train_loss_history[-3:]
+                last3_val = val_loss_history[-3:]
+                if (last3_train[0] < last3_train[1] < last3_train[2] and
+                    last3_val[0] < last3_val[1] < last3_val[2]):
+                    print(f"  [EARLY STOP] Train+val loss increased for 3 consecutive validation epochs. Stopping.")
+                    early_stop_triggered = True
+                    break
 
         # Save checkpoints
         ckpt = {
@@ -1571,15 +1803,22 @@ def main():
             "steps_per_epoch": steps_per_epoch,
             "best_val_loss": best_val_loss,
             "best_gate_acc": best_gate_acc,
+            "train_loss_history": train_loss_history,
+            "val_loss_history": val_loss_history,
         }
         if (epoch + 1) % 10 == 0:
             torch.save(ckpt, out_dir / "weights" / f"epoch_{epoch+1}.pt")
 
-        if args.arch == "unified":
+        if args.arch in ("unified", "fused"):
             if val_metrics and val_metrics["loss"] < best_val_loss:
                 best_val_loss = val_metrics["loss"]
                 ckpt["best_val_loss"] = best_val_loss
-                torch.save(ckpt, out_dir / "weights" / "best.pt")
+                det_per_img = val_metrics.get("det_per_img", 0)
+                if det_per_img >= 0.5:
+                    torch.save(ckpt, out_dir / "weights" / "best.pt")
+                    print(f"  [BEST] New best model saved (val_loss={best_val_loss:.4f}, det/img={det_per_img:.2f})")
+                else:
+                    print(f"  [SKIP] val_loss improved but det/img={det_per_img:.2f} < 0.5, not saving best")
         else:
             if val_metrics and val_metrics["gate_acc"] > best_gate_acc:
                 best_gate_acc = val_metrics["gate_acc"]
@@ -1588,14 +1827,15 @@ def main():
 
         torch.save(ckpt, out_dir / "weights" / "last.pt")
 
-    torch.save({
-        "epoch": args.epochs - 1,
-        "arch": args.arch,
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-        "global_step": global_step,
-        "steps_per_epoch": steps_per_epoch,
-    }, out_dir / "weights" / "last.pt")
+    if not early_stop_triggered and not loss_crashed:
+        torch.save({
+            "epoch": args.epochs - 1,
+            "arch": args.arch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "global_step": global_step,
+            "steps_per_epoch": steps_per_epoch,
+        }, out_dir / "weights" / "last.pt")
 
     print(f"Training complete. Results in {out_dir}")
 
